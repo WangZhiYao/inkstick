@@ -331,7 +331,7 @@ bool drawDashboardPage(Canvas &canvas, const AppView &view, bool portrait)
         return false;
     }
     const ClockSnapshot &clock = view.clock;
-    const std::string offset = time_settings::formatOffset(view.time.utc_offset_minutes);
+    const std::string week_day = formatWeekDayLine(clock);
 
     char time_text[16];
     if (clock.valid) {
@@ -353,13 +353,13 @@ bool drawDashboardPage(Canvas &canvas, const AppView &view, bool portrait)
         } else {
             std::snprintf(buffer, sizeof(buffer), "%s  ·  %04d-%02d-%02d  ·  %s",
                           wall_clock::weekdayNameUpper(weekday), clock.local.year,
-                          clock.local.month, clock.local.day, offset.c_str());
+                          clock.local.month, clock.local.day, week_day.c_str());
         }
         date_text = buffer;
     } else if (portrait) {
         date_text = "--";
     } else {
-        date_text = "--  ·  " + offset;
+        date_text = "--  ·  " + week_day;
     }
 
     const std::string temperature = formatTemperature(view.sensors, portrait);
@@ -367,14 +367,13 @@ bool drawDashboardPage(Canvas &canvas, const AppView &view, bool portrait)
     const std::string battery = formatBattery(view.sensors, portrait);
     const char *power_source = formatPowerSource(view.sensors);
     const std::string footer = formatDashboardFooter(view);
-    const std::string week_day = formatWeekDayLine(clock);
 
     if (portrait) {
-        glyph_draw_text(canvas, GlyphFont::BebasTimePort, 26, 60, time_text,
+        glyph_draw_text(canvas, GlyphFont::BebasTimePort, 26, 55, time_text,
                         GrayLevel::White);
-        glyph_draw_text(canvas, GlyphFont::Oswald18, 30, 260, date_text.c_str(),
+        glyph_draw_text(canvas, GlyphFont::Oswald18, 30, 255, date_text.c_str(),
                         GrayLevel::White);
-        glyph_draw_text(canvas, GlyphFont::Oswald16, 30, 288, week_day.c_str(),
+        glyph_draw_text(canvas, GlyphFont::Oswald16, 30, 283, week_day.c_str(),
                         GrayLevel::LightGray);
         glyph_draw_text(canvas, GlyphFont::BebasValuePort, 28, 342, temperature.c_str(),
                         GrayLevel::White);
@@ -391,9 +390,9 @@ bool drawDashboardPage(Canvas &canvas, const AppView &view, bool portrait)
         glyph_draw_text(canvas, GlyphFont::Oswald12, 450 - footer_width, 758,
                         footer.c_str(), GrayLevel::LightGray);
     } else {
-        glyph_draw_text(canvas, GlyphFont::BebasTimeLand, 32, 46, time_text,
+        glyph_draw_text(canvas, GlyphFont::BebasTimeLand, 32, 50, time_text,
                         GrayLevel::White);
-        glyph_draw_text(canvas, GlyphFont::Oswald16, 38, 264, date_text.c_str(),
+        glyph_draw_text(canvas, GlyphFont::Oswald16, 38, 268, date_text.c_str(),
                         GrayLevel::LightGray);
         glyph_draw_text(canvas, GlyphFont::BebasValueLand, 36, 332, temperature.c_str(),
                         GrayLevel::White);

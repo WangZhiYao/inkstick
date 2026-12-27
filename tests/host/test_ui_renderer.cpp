@@ -1360,27 +1360,6 @@ void testDevicePage()
 
 // --------------------------------------------------------------- DASHBOARD pages
 
-std::string expectedDateLine(const AppView &view, bool portrait)
-{
-    const std::string offset = time_settings::formatOffset(view.time.utc_offset_minutes);
-    if (!view.clock.valid) {
-        return portrait ? "--" : "--  ·  " + offset;
-    }
-    const int weekday = wall_clock::weekdayIndex(view.clock.local.year, view.clock.local.month,
-                                                 view.clock.local.day);
-    char buffer[96];
-    if (portrait) {
-        std::snprintf(buffer, sizeof(buffer), "%s  ·  %04d-%02d-%02d",
-                      wall_clock::weekdayNameUpper(weekday), view.clock.local.year,
-                      view.clock.local.month, view.clock.local.day);
-    } else {
-        std::snprintf(buffer, sizeof(buffer), "%s  ·  %04d-%02d-%02d  ·  %s",
-                      wall_clock::weekdayNameUpper(weekday), view.clock.local.year,
-                      view.clock.local.month, view.clock.local.day, offset.c_str());
-    }
-    return buffer;
-}
-
 std::string expectedWeekDayLine(const AppView &view)
 {
     if (!view.clock.valid) return "WEEK --  ·  DAY --";
@@ -1392,6 +1371,27 @@ std::string expectedWeekDayLine(const AppView &view)
     if (week <= 0 || day <= 0) return "WEEK --  ·  DAY --";
     char buffer[48];
     std::snprintf(buffer, sizeof(buffer), "WEEK %d  ·  DAY %d", week, day);
+    return buffer;
+}
+
+std::string expectedDateLine(const AppView &view, bool portrait)
+{
+    const std::string week_day = expectedWeekDayLine(view);
+    if (!view.clock.valid) {
+        return portrait ? "--" : "--  ·  " + week_day;
+    }
+    const int weekday = wall_clock::weekdayIndex(view.clock.local.year, view.clock.local.month,
+                                                 view.clock.local.day);
+    char buffer[96];
+    if (portrait) {
+        std::snprintf(buffer, sizeof(buffer), "%s  ·  %04d-%02d-%02d",
+                      wall_clock::weekdayNameUpper(weekday), view.clock.local.year,
+                      view.clock.local.month, view.clock.local.day);
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%s  ·  %04d-%02d-%02d  ·  %s",
+                      wall_clock::weekdayNameUpper(weekday), view.clock.local.year,
+                      view.clock.local.month, view.clock.local.day, week_day.c_str());
+    }
     return buffer;
 }
 
@@ -1409,7 +1409,6 @@ void expectTimeGolden(const FakeUiDisplay &display, const AppView &view, bool po
     } else {
         std::snprintf(time_text, sizeof(time_text), "--:--");
     }
-    const std::string offset = time_settings::formatOffset(view.time.utc_offset_minutes);
     std::string date = expectedDateLine(view, portrait);
     const std::string week_day = expectedWeekDayLine(view);
     std::string temperature = "N/A";
@@ -1439,11 +1438,11 @@ void expectTimeGolden(const FakeUiDisplay &display, const AppView &view, bool po
     const std::string footer = footer_buffer;
 
     if (portrait) {
-        glyph_draw_text(ref.canvas, GlyphFont::BebasTimePort, 26, 60, time_text,
+        glyph_draw_text(ref.canvas, GlyphFont::BebasTimePort, 26, 55, time_text,
                         GrayLevel::White);
-        glyph_draw_text(ref.canvas, GlyphFont::Oswald18, 30, 260, date.c_str(),
+        glyph_draw_text(ref.canvas, GlyphFont::Oswald18, 30, 255, date.c_str(),
                         GrayLevel::White);
-        glyph_draw_text(ref.canvas, GlyphFont::Oswald16, 30, 288, week_day.c_str(),
+        glyph_draw_text(ref.canvas, GlyphFont::Oswald16, 30, 283, week_day.c_str(),
                         GrayLevel::LightGray);
         glyph_draw_text(ref.canvas, GlyphFont::BebasValuePort, 28, 342, temperature.c_str(),
                         GrayLevel::White);
@@ -1460,9 +1459,9 @@ void expectTimeGolden(const FakeUiDisplay &display, const AppView &view, bool po
         glyph_draw_text(ref.canvas, GlyphFont::Oswald12, 450 - footer_width, 758,
                         footer.c_str(), GrayLevel::LightGray);
     } else {
-        glyph_draw_text(ref.canvas, GlyphFont::BebasTimeLand, 32, 46, time_text,
+        glyph_draw_text(ref.canvas, GlyphFont::BebasTimeLand, 32, 50, time_text,
                         GrayLevel::White);
-        glyph_draw_text(ref.canvas, GlyphFont::Oswald16, 38, 264, date.c_str(),
+        glyph_draw_text(ref.canvas, GlyphFont::Oswald16, 38, 268, date.c_str(),
                         GrayLevel::LightGray);
         glyph_draw_text(ref.canvas, GlyphFont::BebasValueLand, 36, 332, temperature.c_str(),
                         GrayLevel::White);
