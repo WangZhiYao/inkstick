@@ -30,7 +30,7 @@ Seeed [reTerminal Sticky](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.h
 ## 功能
 
 - **DASHBOARD**：开机即显示。大时钟（横屏 Bebas 222 px / 竖屏 Bebas 200 px）、日期与星期、横竖屏均显示 `WEEK <ISO 周> · DAY <年内日>`（竖屏第二行 / 横屏同一日期行）、SHT40 温湿度、电量/USB、刷新间隔与 NTP 状态；按 `1/5/15/30/60 MIN`（默认 5 分钟）自动重读传感器并重绘。
-- **MENU / SETTINGS**：`AI` 短按进入 MENU（`DASHBOARD` / `SETTINGS`）；SETTINGS 提供 `WIFI` / `TIME` / `DEVICE` / `SOUND` / `ABOUT` 五行，双行版式，横屏同屏 4 行、竖屏 6 行窗口。`SOUND` 点按切换音效并写入 NVS，`DEVICE` 显示传感器、供电、WiFi、RTC 与 NTP 的 8 行状态。
+- **MENU / SETTINGS**：`AI` 短按进入 MENU（`DASHBOARD` / `SETTINGS`）；SETTINGS 提供 `WIFI` / `TIME` / `DEVICE` / `SOUND` / `ABOUT` 五行，双行版式，横屏同屏 4 行、竖屏 6 行窗口。`SOUND` 点按切换音效并写入 NVS，`DEVICE` 显示传感器、供电、WiFi、RTC 与 NTP 的 8 行实时状态；`ABOUT` 展示硬件规格、固件版本与 `THE DECK` 彩蛋入口。
 - **WiFi 配网**：`SETTINGS → WIFI → SET UP WIFI` 启动一次性 SoftAP `INKSTICK-<MAC>`（密码 `lightday`）并在屏幕显示二维码；手机连接后打开 `http://192.168.4.1` 选网并输入密码。凭证写入 NVS，开机自动连接、掉线自动重连；配网会话在 180 s 无操作或 600 s 硬上限后关闭。
 - **TIME 设置**：与 WiFi 共用同一个 setup portal（顶部 `WIFI` / `TIME` 两个 tab）。在 `TIME` tab 设置固定 UTC 偏移（15 分钟步进，默认 UTC+08:00）、两个 NTP 服务器（默认 `pool.ntp.org` / `ntp.aliyun.com`）和 DASHBOARD 刷新间隔；保存后重启 SNTP，同步成功时写入 PCF8563（存 UTC）并标记时间可信。RTC 无效时显示 `--:--` / `--`，到达页保持锁定、关机按夜晚处理。
 - **电源管理**：`AI` 长按 2 s 打开 POWER 菜单（`SLEEP` / `POWER OFF` / `CANCEL`，默认 `SLEEP`）。`SLEEP` 先刷出 `SLEEPING.` 再深睡，`AI` 唤醒后回到 DASHBOARD；`POWER OFF` 需经 `POWER OFF?` 二次确认（默认 `CANCEL`），刷出按本地昼夜变化的 `POWERED OFF` 页后释放电源锁存。电池下整机断电，USB 供电时可能停在深睡。
