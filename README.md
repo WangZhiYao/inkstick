@@ -10,22 +10,7 @@ Seeed [reTerminal Sticky](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.h
 
 ## 界面预览
 
-<p align="center">
-  <img src="docs/images/dashboard-landscape.png" width="440" alt="DASHBOARD 横屏">
-  <img src="docs/images/dashboard-portrait.png" width="260" alt="DASHBOARD 竖屏">
-</p>
-<p align="center"><sub>DASHBOARD：横屏 800×480 与竖屏 480×800 两套版式</sub></p>
-
-<p align="center">
-  <img src="docs/images/settings-portrait.png" width="260" alt="SETTINGS 竖屏">
-  <img src="docs/images/wifi-setup.png" width="440" alt="WIFI SETUP 配网页">
-</p>
-<p align="center"><sub>SETTINGS 与 WIFI SETUP：二维码用于连接一次性的 SoftAP</sub></p>
-
-<p align="center">
-  <img src="docs/images/lightday-hour20.png" width="620" alt="A LIGHT-DAY OF FACTS HOUR 20 卡片">
-</p>
-<p align="center"><sub>A LIGHT-DAY OF FACTS：HOUR 20 / Voyager 1 卡片</sub></p>
+![INKSTICK 界面总览：DASHBOARD、MENU、SETTINGS、ABOUT、POWER 菜单与 A LIGHT-DAY OF FACTS](docs/images/board.png)
 
 ## 功能
 
@@ -122,7 +107,7 @@ main/                    自研应用层
   dashboard_glyphs.bin   DASHBOARD 动态字形
 components/              vendored 驱动与 sticky_hal 板级驱动层
 tests/host/              主机测试、stub 与测试 runner
-docs/images/             README 界面截图（由固件内嵌帧与 glyph atlas 渲染）
+docs/images/             README 界面预览（视觉板，直接解码固件内嵌帧与 glyph atlas 渲染）
 partitions.csv           分区表：nvs / phy_init / 4 MB factory app
 sdkconfig.defaults       目标、PSRAM、Flash 与 SNTP 配置基线
 ```
