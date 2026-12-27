@@ -1,0 +1,11 @@
+# 构建产物 / 本地生成文件
+build/
+sdkconfig
+sdkconfig.old
+
+# idf 组件管理器拉取的依赖 (版本由 dependencies.lock 锁定, lock 文件提交)
+managed_components/
+
+# clangd 后台索引
+.cache/
+__pycache__/

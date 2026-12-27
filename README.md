@@ -1,0 +1,159 @@
+# inkstick
+
+![target](https://img.shields.io/badge/target-ESP32--S3-blue)
+![ESP-IDF](https://img.shields.io/badge/ESP--IDF-6.1.1-red)
+
+Seeed [reTerminal Sticky](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html)（ESP32-S3 磁吸电子纸）的独立社区固件。它把一块 3.97 英寸、800×480、四阶灰度的电子纸变成常亮的安静信息屏：开机即 **DASHBOARD**，用手机网页完成 WiFi 与时区/NTP 配置，温湿度、电量与时间始终在眼前；ABOUT 里还藏着一套名为 **A LIGHT-DAY OF FACTS** 的星空卡片。
+
+> [!NOTE]
+> 本项目不是 Seeed 官方固件。板级驱动提取自 [OSHW-reTerminal-Sticky](https://github.com/Seeed-Projects/OSHW-reTerminal-Sticky) 并在本地做过最小补丁；来源、许可、补丁清单与同步方法见 [components/README.md](components/README.md)。
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/images/dashboard-landscape.png" width="440" alt="DASHBOARD 横屏">
+  <img src="docs/images/dashboard-portrait.png" width="260" alt="DASHBOARD 竖屏">
+</p>
+<p align="center"><sub>DASHBOARD：横屏 800×480 与竖屏 480×800 两套版式</sub></p>
+
+<p align="center">
+  <img src="docs/images/settings-portrait.png" width="260" alt="SETTINGS 竖屏">
+  <img src="docs/images/wifi-setup.png" width="440" alt="WIFI SETUP 配网页">
+</p>
+<p align="center"><sub>SETTINGS 与 WIFI SETUP：二维码用于连接一次性的 SoftAP</sub></p>
+
+<p align="center">
+  <img src="docs/images/lightday-hour20.png" width="620" alt="A LIGHT-DAY OF FACTS HOUR 20 卡片">
+</p>
+<p align="center"><sub>A LIGHT-DAY OF FACTS：HOUR 20 / Voyager 1 卡片</sub></p>
+
+## 功能
+
+- **DASHBOARD**：开机即显示。大时钟（横屏 Bebas 222 px / 竖屏 Bebas 200 px）、日期与星期、竖屏 `WEEK <ISO 周> · DAY <年内日>`、SHT40 温湿度、电量/USB、刷新间隔与 NTP 状态；按 `1/5/15/30/60 MIN`（默认 5 分钟）自动重读传感器并重绘。
+- **MENU / SETTINGS**：`AI` 短按进入 MENU（`DASHBOARD` / `SETTINGS`）；SETTINGS 提供 `WIFI` / `TIME` / `DEVICE` / `SOUND` / `ABOUT` 五行，双行版式，横屏同屏 4 行、竖屏 6 行窗口。`SOUND` 点按切换音效并写入 NVS，`DEVICE` 显示传感器、供电、WiFi、RTC 与 NTP 的 8 行状态。
+- **WiFi 配网**：`SETTINGS → WIFI → SET UP WIFI` 启动一次性 SoftAP `INKSTICK-<MAC>`（密码 `lightday`）并在屏幕显示二维码；手机连接后打开 `http://192.168.4.1` 选网并输入密码。凭证写入 NVS，开机自动连接、掉线自动重连；配网会话在 180 s 无操作或 600 s 硬上限后关闭。
+- **TIME 设置**：与 WiFi 共用同一个 setup portal（顶部 `WIFI` / `TIME` 两个 tab）。在 `TIME` tab 设置固定 UTC 偏移（15 分钟步进，默认 UTC+08:00）、两个 NTP 服务器（默认 `pool.ntp.org` / `ntp.aliyun.com`）和 DASHBOARD 刷新间隔；保存后重启 SNTP，同步成功时写入 PCF8563（存 UTC）并标记时间可信。RTC 无效时显示 `--:--` / `--`，到达页保持锁定、关机按夜晚处理。
+- **电源管理**：`AI` 长按 2 s 打开 POWER 菜单（`SLEEP` / `POWER OFF` / `CANCEL`，默认 `SLEEP`）。`SLEEP` 先刷出 `SLEEPING.` 再深睡，`AI` 唤醒后回到 DASHBOARD；`POWER OFF` 需经 `POWER OFF?` 二次确认（默认 `CANCEL`），刷出按本地昼夜变化的 `POWERED OFF` 页后释放电源锁存。电池下整机断电，USB 供电时可能停在深睡。
+- **A LIGHT-DAY OF FACTS**：`SETTINGS → ABOUT` 点按 `THE DECK` 进入的彩蛋卡片集，包含 24 张天文学卡片与 `HOUR 24` 到达页，横竖屏各一套预渲染四灰帧。`HOUR 24` 在有效本地时间 23:00 前锁定为 `STILL IN TRANSIT.`，23:00–23:59 解锁为 `THE SIGNAL ARRIVES.` 并响铃，00:00 重新上锁。
+- **横竖屏切换**：IMU 姿态变化自动在横屏 800×480 与竖屏 480×800 之间切换；FaceUp / FaceDown 保持当前版式。
+- **输入安全**：电子纸全刷需要 1–2 s，启动、刷新与自动重绘期间的输入会被丢弃，排队中的旧输入按 epoch 失效；长按 AI 也不会让更早的点击在 POWER 菜单或确认页上重放。
+- **音效**：`SOUND` 为总开关（默认 ON，NVS 持久化），控制点按、按键与系统提示音；到站、睡眠、关机与 EXT1 唤醒有系统音。
+
+## 硬件
+
+| 部件 | 规格 |
+| --- | --- |
+| SoC | ESP32-S3R8，8 MB Octal PSRAM（80 MHz），32 MB QSPI Flash |
+| 显示 | 3.97" 800×480 四阶灰度电子纸；SSD1677 / SSD2677 上电自动探测 |
+| 触摸 | GT911 电容触摸（I2C0） |
+| 按键 | `UP` / `DOWN` / `AI` 三键；`AI` 兼作电源键（长按 2 s） |
+| 传感器 | SHT40 温湿度、LSM6DS3TR-C 六轴 IMU、PCF8563 RTC |
+| 电源 | BQ27220 电量计、BQ25616 充电、750 mAh 电池、USB 在位检测 |
+| 存储 / 音频 | microSD（与电子纸共享 SPI2）、PDM 麦克风、无源蜂鸣器 |
+| USB | CH343，以 USB-CDC 枚举；Linux 下通常为 `/dev/ttyACM0`，无需 WCH 驱动 |
+
+## 快速开始
+
+### 构建与烧录
+
+前置条件：ESP-IDF **v6.1.1**、一根 USB-C 数据线。工程固定目标为 `esp32s3`，硬件配置与分区分别在 `sdkconfig.defaults` 与 `partitions.csv` 中。
+
+```bash
+. $IDF_PATH/export.sh          # ESP-IDF v6.1.1
+idf.py build
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+`sdkconfig` 与 `managed_components/` 不入库：首次构建会按 `main/idf_component.yml` 由组件管理器拉取 `espressif/qrcode` 等依赖并生成配置。
+
+> [!TIP]
+> 串口设备不同时替换 `/dev/ttyACM0`；烧录前请先关闭占用串口的 `idf.py monitor`。
+
+### 主机测试
+
+`tests/host/` 不依赖 ESP-IDF 或硬件，覆盖纯模块、`App` 状态机与门户网页 JS 逻辑：
+
+```bash
+./tests/host/run_tests.sh
+```
+
+需要 `g++` / `gcc`、`node`，以及已拉取的 `managed_components/`（`idf.py reconfigure` 或先完成一次 `idf.py build`）。共 14 个 suite（fail-closed，缺测试或套件清单不一致会失败），临时产物默认写入 `/tmp/inkstick-host-tests`，可用 `BUILD_DIR` 覆盖。
+
+## 操作
+
+| 输入 | 行为 |
+| --- | --- |
+| `UP` / `DOWN` | 在 MENU、SETTINGS、POWER 菜单与确认页移动高亮；在卡片页翻页 |
+| 滑动 | 在 MENU、POWER 菜单与确认页移动高亮，在卡片页翻页；SETTINGS 忽略滑动 |
+| 点按 | 执行 MENU / SETTINGS / POWER 菜单 / `POWER OFF?` 选项，触发 WIFI 页按钮；点按 ABOUT 的 `THE DECK` 进入彩蛋卡片 |
+| `AI` 短按 | MENU 中进入选项；SETTINGS 中返回 MENU；子页中返回上级；WIFI 配网或 TIME 设置中取消；POWER 菜单与确认页执行高亮项 |
+| `AI` 长按 2 s | 打开 POWER 菜单（默认 `SLEEP`）；在 POWER 菜单或 `POWER OFF?` 内再次长按会被忽略 |
+
+### 配网与校时
+
+1. 进入 `SETTINGS → WIFI → SET UP WIFI`，屏幕显示二维码、`INKSTICK-<MAC>`、密码 `lightday` 与地址 `http://192.168.4.1`。
+2. 手机连接该 SoftAP，打开 `http://192.168.4.1`；页面顶部可在 `WIFI` 与 `TIME` 两个 tab 间切换。
+3. 在 `WIFI` tab 选择网络并输入密码；保存成功后立即关闭 AP/portal，凭证留在 NVS。
+4. `SETTINGS → TIME` 直接打开同一个 portal 的 `TIME` tab（也可从 `WIFI` 入口切换过去），保存时区、NTP 与刷新间隔；保存约 5 秒后结束 setup 会话并打开 DASHBOARD。
+5. 任一 setup 会话在 180 秒无操作或达到 600 秒硬上限时自动结束；`AI` 可随时取消。
+
+## 项目结构
+
+```text
+main/                    自研应用层
+  app_main.cpp           组合根：初始化顺序、NVS、装配 App
+  app.{h,cpp}            屏幕状态机、输入路由、刷新调度、电源流程
+  app_platform.h         应用 ↔ 硬件 port 接口
+  esp_platform.{h,cpp}   生产适配器（事件 / 传感器 / 蜂鸣器 / 电源 / 刷新）
+  app_types.h            Layout / Screen / InputEvent / AppView
+  ui_geometry.*          命中框、按钮矩形、坐标旋转与版式映射
+  ui_display.h / ui_renderer.* / esp_ui_display.cpp
+                         渲染器与 PSRAM 逻辑帧缓冲
+  assets* / frame_store.* / glyph_font.*
+                         内嵌 RLE 帧、帧号清单与 DASHBOARD 字形 atlas
+  wall_clock.* / time_settings.* / esp_clock.*
+                         时间有效性、时区 / NTP 配置、SNTP / RTC / NVS 适配
+  wifi_* / portal_* / captive_dns*
+                         WiFi 状态机、统一 setup portal 与 DNS
+  web/                   手机端 portal 页面模板（构建时嵌入）
+  sound.*                界面音效与 SOUND 开关
+  lightday.rle           彩蛋卡片帧（横竖各 26 帧）
+  ui.rle                 菜单 / 设置 / 电源 / 收尾页 / DASHBOARD 底图（52 帧）
+  dashboard_glyphs.bin   DASHBOARD 动态字形
+components/              vendored 驱动与 sticky_hal 板级驱动层
+tests/host/              主机测试、stub 与测试 runner
+docs/images/             README 界面截图（由固件内嵌帧与 glyph atlas 渲染）
+partitions.csv           分区表：nvs / phy_init / 4 MB factory app
+sdkconfig.defaults       目标、PSRAM、Flash 与 SNTP 配置基线
+```
+
+驱动来源、本地补丁与上游同步方法记录在 [components/README.md](components/README.md)。
+
+## 开发提示
+
+- 新增 `main/*.cpp` 需登记到 `main/CMakeLists.txt`；手机端页面放在 `main/web/*.html`，通过 `EMBED_TXTFILES` 嵌入，不要在 C++ 里内联 HTML。
+- 命中框与按钮矩形统一在 `main/ui_geometry.cpp`，帧号统一在 `main/assets_manifest.h`；重排或新增预渲染帧时同步更新清单与主机测试。
+- 自研模块日志使用 `esp_log` 和 `ink.<模块>` 标签；修改 `main/` 后先跑 `./tests/host/run_tests.sh`，再执行 `idf.py build`；涉及硬件、驱动或电源流程的改动还需要在真机上确认启动日志与行为。
+
+## 已知限制
+
+- 分区表只有单个 4 MB `factory` 应用分区，不支持 OTA；启用 OTA 前需要重新分区。
+- 时区为固定 UTC 偏移，不处理夏令时。
+- 工具页与状态页使用 5×9 ASCII 点阵字体，不显示中文。
+- microSD 与 PDM 麦克风驱动已包含在 `components/`，但应用层尚未接入相应界面功能。
+
+## License
+
+Copyright 2026 inkstick contributors.
+
+- 本仓库自研部分（`main/`、`tests/`、文档等）采用 **Apache-2.0** 许可，全文见 [LICENSE](LICENSE)。
+- `components/` 中提取自 [OSHW-reTerminal-Sticky](https://github.com/Seeed-Projects/OSHW-reTerminal-Sticky) 的板级驱动与 `sticky_hal` 沿用上游 **MIT** 许可，全文见 [components/OSHW-reTerminal-Sticky-LICENSE](components/OSHW-reTerminal-Sticky-LICENSE)；`components/button` 沿用其 **Apache-2.0** 许可，见 [components/button/license.txt](components/button/license.txt)。
+- 通过 IDF Component Manager 引入的 `espressif/qrcode`、`espressif/cmake_utilities` 为 **Apache-2.0**；`managed_components/` 不入库，首次配置/构建时会随组件拉取其许可文件。
+- UI 字体 Russo One、Bebas Neue、Oswald 使用 **SIL Open Font License 1.1**；渲染脚本不把字体文件本身纳入仓库。
+
+## 参考与致谢
+
+- [reTerminal Sticky 产品页](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html)
+- [OSHW-reTerminal-Sticky](https://github.com/Seeed-Projects/OSHW-reTerminal-Sticky)：板级驱动、原理图与出厂固件档案（MIT）
+- [reTerminal Sticky 官方文档](https://www.seeedstudio.com/sticky/docs/zh/device-guide/esp-basics/)
+- `espressif/qrcode`、`espressif/cmake_utilities`（通过 IDF Component Manager 管理）

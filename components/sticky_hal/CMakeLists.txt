@@ -1,0 +1,43 @@
+# reTerminal Sticky 板级驱动层 —— 提取自 OSHW-reTerminal-Sticky dashboard 示例
+# 来源与许可见 components/README.md; 引脚定义见 pin_config.h
+idf_component_register(
+    SRCS
+        "app_event.cpp"
+        "board/board.cpp"
+        "devices/sticky_battery.cpp"
+        "devices/sticky_buttons.cpp"
+        "devices/sticky_buzzer.cpp"
+        "devices/sticky_charger.cpp"
+        "devices/sticky_display.cpp"
+        "devices/sticky_imu.cpp"
+        "devices/sticky_microphone.cpp"
+        "devices/sticky_power.cpp"
+        "devices/sticky_rtc.cpp"
+        "devices/sticky_sdcard.cpp"
+        "devices/sticky_sht40.cpp"
+        "devices/sticky_touch.cpp"
+        "ui/canvas.cpp"
+        "ui/font.cpp"
+    INCLUDE_DIRS
+        "."
+        "board"
+        "devices"
+        "ui"
+    REQUIRES
+        bq27220
+        button
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_i2s
+        esp_driver_ledc
+        esp_driver_sdspi
+        esp_driver_spi
+        esp_timer
+        esp_hw_support
+        fatfs
+        gt911
+        sdmmc
+        seeed_epaper
+    PRIV_REQUIRES
+        log
+)

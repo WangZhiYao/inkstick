@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    name: Firmware build + host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: espressif/idf:v6.1.1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Fetch managed components
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py -B build reconfigure
+
+      - name: Host tests (14 suites, fail-closed)
+        run: ./tests/host/run_tests.sh
+
+      - name: Build firmware
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py -B build build
+
+      - name: Check app image size
+        run: |
+          size=$(stat -c%s build/inkstick.bin)
+          limit=$((4 * 1024 * 1024))  # factory app partition in partitions.csv
+          pct=$((size * 100 / limit))
+          echo "inkstick.bin: ${size} bytes / ${limit} bytes (${pct}%), $((limit - size)) bytes free" >> "$GITHUB_STEP_SUMMARY"
+          if (( size > limit )); then
+            echo "::error::inkstick.bin exceeds the 4 MB factory app partition"
+            exit 1
+          fi
+
+      - name: Build merged flash image
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py -B build merge-bin -o inkstick-merged.bin
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: inkstick-firmware
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/inkstick-merged.bin
+            build/inkstick.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/flasher_args.json

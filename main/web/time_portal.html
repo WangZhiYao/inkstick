@@ -1,0 +1,210 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>INKSTICK — TIME</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+main{max-width:560px;margin:0 auto;padding:28px 22px 48px}
+.brand{font-weight:800;letter-spacing:.14em;font-size:15px;color:#aaa}
+.tabs{display:flex;gap:10px;margin:16px 0 0;border-bottom:1px solid #333}
+.tabs a{flex:1;padding:12px 0;text-align:center;color:#777;text-decoration:none;font-size:12px;letter-spacing:.14em;text-transform:uppercase;font-weight:700}
+.tabs a.on{color:#fff;border-bottom:2px solid #fff;margin-bottom:-1px}
+.tabs a:hover{color:#fff}
+h1{font-size:44px;line-height:.95;letter-spacing:-.02em;margin:16px 0 8px;text-transform:uppercase}
+p{color:#aaa;line-height:1.45;font-size:15px;margin:8px 0 18px}
+.rule{height:1px;background:#444;margin:18px 0}
+.status{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#aaa;min-height:18px;margin-bottom:8px}
+.status.on{color:#fff}.status.err{color:#fff}
+label{display:block;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#888;margin:14px 0 6px}
+input{width:100%;background:#111;color:#fff;border:1px solid #333;padding:13px 12px;font-size:16px;border-radius:0}
+.pick{position:relative}
+.pick-btn{width:100%;display:flex;align-items:center;justify-content:space-between;background:#111;color:#fff;border:1px solid #333;padding:13px 16px 13px 12px;font-size:16px;font-family:inherit;text-align:left;border-radius:0;cursor:pointer}
+.pick-btn::after{content:"";width:8px;height:8px;border-right:1.5px solid #aaa;border-bottom:1.5px solid #aaa;transform:translateY(-2px) rotate(45deg);flex:none;margin-left:12px}
+.pick-btn[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135deg)}
+.pick-btn:disabled{opacity:.45;cursor:default}
+.pick-menu{position:absolute;z-index:20;left:0;right:0;top:calc(100% + 4px);max-height:280px;overflow-y:auto;background:#111;border:1px solid #444;scrollbar-width:thin;scrollbar-color:#444 #111}
+.pick-menu::-webkit-scrollbar{width:6px}
+.pick-menu::-webkit-scrollbar-track{background:#111}
+.pick-menu::-webkit-scrollbar-thumb{background:#444}
+.pick-menu[hidden]{display:none}
+.pick-item{display:block;width:100%;background:#111;color:#fff;border:0;border-bottom:1px solid #222;padding:12px;text-align:left;font-size:15px;font-family:inherit;border-radius:0;cursor:pointer}
+.pick-item:last-child{border-bottom:0}
+.pick-item:hover,.pick-item:focus{background:#fff;color:#000;outline:none}
+.pick-item.is-selected{background:#fff;color:#000}
+button.go{width:100%;margin-top:16px;background:#fff;color:#000;border:0;padding:14px;font-size:13px;letter-spacing:.12em;text-transform:uppercase;font-weight:700}
+button.go:disabled{opacity:.35}
+input:disabled{opacity:.45}
+input[type="hidden"]{display:none}
+.hint{font-size:11px;color:#777;margin-top:24px;line-height:1.6}
+</style></head><body><main>
+<div class="brand">INKSTICK / SETUP</div>
+<nav class="tabs"><a href="/wifi">WIFI</a><a class="on" href="/time" aria-current="page">TIME</a></nav>
+<h1>Set the clock.</h1>
+<p>Timezone, NTP servers, and how often the time page redraws. The device leaves its network briefly while this page is open.</p>
+<div class="rule"></div>
+<div id="status" class="status">READY</div>
+<label for="offset-btn">Timezone</label>
+<div class="pick" id="offset-pick">
+<button class="pick-btn" id="offset-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="offset-menu"><span id="offset-label">{{OFFSET_LABEL}}</span></button>
+<div class="pick-menu" id="offset-menu" role="listbox" hidden>{{OFFSET_OPTIONS}}</div>
+<input id="offset" type="hidden" value="{{OFFSET_VALUE}}">
+</div>
+<label for="ntp1">NTP server 1</label>
+<input id="ntp1" autocomplete="off" autocapitalize="none" spellcheck="false" value="{{NTP1}}">
+<label for="ntp2">NTP server 2 (optional)</label>
+<input id="ntp2" autocomplete="off" autocapitalize="none" spellcheck="false" value="{{NTP2}}">
+<label for="refresh-btn">Time page refresh</label>
+<div class="pick" id="refresh-pick">
+<button class="pick-btn" id="refresh-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="refresh-menu"><span id="refresh-label">{{REFRESH_LABEL}}</span></button>
+<div class="pick-menu" id="refresh-menu" role="listbox" hidden>{{REFRESH_OPTIONS}}</div>
+<input id="refresh" type="hidden" value="{{REFRESH_VALUE}}">
+</div>
+<button class="go" id="save" type="button">SAVE</button>
+<div class="hint">{{AP_SSID}} · password {{AP_PASSWORD}} · {{PORTAL_URL}}<br>Keep this page open; it shows when the settings are saved.</div>
+</main><script>
+const $=s=>document.querySelector(s);
+let busy=false;
+let polling=false;
+let epoch=0;
+let timer=null;
+function setStatus(t,cls){const e=$('#status');e.textContent=t;e.className='status '+(cls||'');}
+function setBusy(b){busy=b;$('#save').disabled=b;}
+let openPickBtn=null,openPickMenu=null;
+function closePick(){
+  if(!openPickMenu)return;
+  openPickMenu.hidden=true;
+  openPickBtn.setAttribute('aria-expanded','false');
+  openPickBtn=null;openPickMenu=null;
+}
+function setupPick(inputId,btnId,labelId,menuId){
+  const input=$(inputId),btn=$(btnId),label=$(labelId),menu=$(menuId);
+  btn.onclick=()=>{
+    if(btn.disabled)return;
+    const opening=openPickBtn!==btn;
+    closePick();
+    if(!opening)return;
+    menu.hidden=false;
+    btn.setAttribute('aria-expanded','true');
+    if(typeof menu.querySelector==='function'){
+      const selected=menu.querySelector('.is-selected');
+      if(selected)menu.scrollTop=Math.max(0,selected.offsetTop-menu.clientHeight/2);
+    }
+    openPickBtn=btn;openPickMenu=menu;
+  };
+  menu.onclick=(ev)=>{
+    let el=ev.target;
+    while(el&&el!==menu&&!(el.getAttribute&&el.getAttribute('data-value')!==null))el=el.parentElement;
+    if(!el||el===menu)return;
+    input.value=el.getAttribute('data-value');
+    label.textContent=el.textContent.trim();
+    if(menu.children){
+      for(const item of menu.children){
+        const selected=item===el;
+        item.classList.toggle('is-selected',selected);
+        item.setAttribute('aria-selected',selected?'true':'false');
+      }
+    }
+    closePick();
+  };
+}
+function cancelTimer(){if(timer!==null){clearTimeout(timer);timer=null;}}
+function stopPolling(){polling=false;epoch++;cancelTimer();}
+function schedulePoll(my,ms){
+  if(!polling||my!==epoch)return;
+  cancelTimer();
+  timer=setTimeout(()=>{timer=null;poll(my);},ms);
+}
+function startPolling(ms){
+  polling=true;epoch++;cancelTimer();
+  const my=epoch;
+  schedulePoll(my,ms);
+}
+function lockForm(){
+  closePick();
+  $('#offset').disabled=true;
+  $('#refresh').disabled=true;
+  $('#offset-btn').disabled=true;
+  $('#refresh-btn').disabled=true;
+  $('#ntp1').disabled=true;
+  $('#ntp2').disabled=true;
+  $('#save').disabled=true;
+  busy=true;
+}
+async function poll(my){
+  if(!polling||my!==epoch)return;
+  let j=null;
+  try{
+    const r=await fetch('/time/status');
+    j=await r.json();
+  }catch(e){
+    if(polling&&my===epoch)schedulePoll(my,1500);
+    return;
+  }
+  if(!polling||my!==epoch)return;
+  if(!j||typeof j.active==='undefined'){schedulePoll(my,1000);return;}
+  if(j.saved){
+    stopPolling();
+    setStatus('SAVED — YOU CAN CLOSE THIS PAGE','on');
+    lockForm();
+    return;
+  }
+  if(j.timed_out){
+    stopPolling();
+    setBusy(false);
+    setStatus('SETUP TIMED OUT — REJOIN THE DEVICE WIFI','err');
+    return;
+  }
+  if(j.error){
+    stopPolling();
+    setBusy(false);
+    setStatus(String(j.error),'err');
+    return;
+  }
+  if(!j.active){
+    stopPolling();
+    setBusy(false);
+    setStatus('SETUP CLOSED — REJOIN THE DEVICE WIFI','err');
+    return;
+  }
+  if(j.save_pending){setStatus('SAVING…','on');schedulePoll(my,500);return;}
+  schedulePoll(my,1000);
+}
+$('#save').onclick=async()=>{
+  if(busy)return;
+  const offset=$('#offset').value;
+  const ntp1=$('#ntp1').value.trim();
+  const ntp2=$('#ntp2').value.trim();
+  const refresh=$('#refresh').value;
+  if(!ntp1){setStatus('ENTER AN NTP SERVER','err');return;}
+  setBusy(true);
+  setStatus('SAVING…','on');
+  try{
+    const body='offset='+encodeURIComponent(offset)+'&ntp1='+encodeURIComponent(ntp1)+'&ntp2='+encodeURIComponent(ntp2)+'&refresh='+encodeURIComponent(refresh);
+    const r=await fetch('/time/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body});
+    let j=null;
+    try{j=await r.json();}catch(e){j=null;}
+    if(!r.ok||!j||!j.ok){
+      setStatus((j&&j.error)?String(j.error):'SETTINGS NOT SAVED','err');
+      setBusy(false);
+      return;
+    }
+    startPolling(250);
+  }catch(e){
+    setStatus('REQUEST FAILED','err');
+    setBusy(false);
+  }
+};
+setupPick('#offset','#offset-btn','#offset-label','#offset-menu');
+setupPick('#refresh','#refresh-btn','#refresh-label','#refresh-menu');
+if(typeof document.addEventListener==='function'){
+  document.addEventListener('click',(ev)=>{
+    if(!openPickMenu)return;
+    const t=ev.target;
+    if(t&&typeof t.closest==='function'&&t.closest('.pick'))return;
+    closePick();
+  });
+  document.addEventListener('keydown',(ev)=>{
+    if(ev.key==='Escape')closePick();
+  });
+}
+</script></body></html>
