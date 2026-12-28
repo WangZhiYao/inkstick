@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']        # push v-prefixed tags only
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build firmware and create release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write   # allow GITHUB_TOKEN to create the release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.1.1
+          target: esp32s3
+          command: idf.py -B build build && idf.py -B build merge-bin -o inkstick-merged.bin
+
+      - name: Check app image size
+        run: |
+          size=$(stat -c%s build/inkstick.bin)
+          limit=$((4 * 1024 * 1024))  # factory app partition in partitions.csv
+          pct=$((size * 100 / limit))
+          echo "inkstick.bin: ${size} bytes / ${limit} bytes (${pct}%), $((limit - size)) bytes free" >> "$GITHUB_STEP_SUMMARY"
+          if (( size > limit )); then
+            echo "::error::inkstick.bin exceeds the 4 MB factory app partition"
+            exit 1
+          fi
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            build/inkstick.bin \
+            build/inkstick-merged.bin \
+            build/bootloader/bootloader.bin \
+            build/partition_table/partition-table.bin \
+            build/flasher_args.json
