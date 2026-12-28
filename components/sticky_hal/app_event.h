@@ -13,7 +13,8 @@ enum class AppEvent {
     ClockMinuteTick,
     EnterDeepSleep,
     // Raw touch gestures in the panel's landscape coordinate system.
-    // main/ maps them to logical next/previous for the current layout.
+    // modules/ui/ui_geometry.cpp maps them to logical next/previous for the
+    // current layout.
     SwipeLeft,
     SwipeRight,
     // A short touch without a swipe. Coordinates travel with the event; the

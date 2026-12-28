@@ -24,6 +24,6 @@ direct_dependencies:
 - espressif/cmake_utilities
 - espressif/qrcode
 - idf
-manifest_hash: 77c18cf1b932a68ed040e1a76bb3200b54acdef9200645b159873c3a281853e2
+manifest_hash: 74e3204df40f93011b4604434d536fa9addc6fc52854645acfb3039bb899992d
 target: esp32s3
 version: 3.0.0

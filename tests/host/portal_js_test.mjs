@@ -1,4 +1,4 @@
-// Host test for the captive portal page script in main/web/portal.html
+// Host test for the captive portal page script in modules/portal/web/portal.html
 // (embedded into the firmware via EMBED_TXTFILES / portal_page.h).
 //
 // Extracts the single <script> block from the HTML template and runs it in a
@@ -17,7 +17,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const pagePath = path.join(root, 'main/web/portal.html');
+const pagePath = path.join(root, 'modules/portal/web/portal.html');
 const html = fs.readFileSync(pagePath, 'utf8');
 
 function extractScript(source) {

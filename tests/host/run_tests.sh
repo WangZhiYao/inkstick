@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Host test runner for the pure/host-compilable parts of main/.
+# Host test runner for the pure/host-compilable parts of modules/ + main/.
 # Does NOT require ESP-IDF; see tests/host/README.md for the compile model.
 # Fail-closed: every suite is explicitly registered below and checked against
 # EXPECTED_SUITES; deleting/renaming a test aborts instead of silently skipping.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+
+# Component boundary check (fail-closed): parses modules/*/CMakeLists.txt and
+# main/CMakeLists.txt and fails if a source/public header includes another
+# component's header without declaring REQUIRES / PRIV_REQUIRES, uses another
+# component's private header, or introduces a dependency cycle.
+echo "== component boundaries =="
+python3 tools/check_component_boundaries.py
 
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-/tmp/zig-cache}"
 export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-/tmp/zig-cache}"
@@ -17,11 +24,23 @@ BUILD_DIR="${BUILD_DIR:-/tmp/inkstick-host-tests}"
 mkdir -p "$BUILD_DIR"
 rm -f "$BUILD_DIR"/*.o "$BUILD_DIR"/*.out 2>/dev/null || true
 
-BASE_FLAGS=(-std=c++17 -Wall -Wextra -Werror -I main -I tests/host/stubs)
+BASE_FLAGS=(
+    -std=c++17 -Wall -Wextra -Werror
+    -I tests/host/stubs
+    -I modules/core/include
+    -I modules/clock/include
+    -I modules/portal/include
+    -I modules/wifi/include
+    -I modules/assets/include
+    -I modules/ui/include
+    -I modules/sound/include
+    -I modules/app/include
+)
 UI_INCLUDES=(-I components/sticky_hal/ui)
 ASSET_DIR="$BUILD_DIR/assets"
 mkdir -p "$ASSET_DIR"
-cp main/lightday.rle main/ui.rle main/dashboard_glyphs.bin "$ASSET_DIR/"
+cp modules/assets/lightday.rle modules/assets/ui.rle \
+    modules/assets/dashboard_glyphs.bin "$ASSET_DIR/"
 (
     cd "$ASSET_DIR"
     ld -r -b binary -o lightday_blob.o lightday.rle
@@ -99,39 +118,45 @@ run_case test_app_event \
     tests/host/test_app_event.cpp components/sticky_hal/app_event.cpp \
     -I components/sticky_hal
 
-run_case test_wall_clock tests/host/test_wall_clock.cpp main/wall_clock.cpp
+run_case test_wall_clock tests/host/test_wall_clock.cpp modules/clock/wall_clock.cpp
 
-run_case test_ui_geometry tests/host/test_ui_geometry.cpp main/ui_geometry.cpp
+run_case test_ui_geometry tests/host/test_ui_geometry.cpp modules/ui/ui_geometry.cpp
 
-run_case test_app tests/host/test_app.cpp main/app.cpp main/ui_geometry.cpp \
-    main/wall_clock.cpp main/time_settings.cpp main/portal_form.cpp
+run_case test_app tests/host/test_app.cpp modules/app/app.cpp \
+    modules/ui/ui_geometry.cpp modules/clock/wall_clock.cpp \
+    modules/clock/time_settings.cpp modules/core/portal_form.cpp
 
 run_case test_frame_store "${UI_INCLUDES[@]}" \
-    tests/host/test_frame_store.cpp main/frame_store.cpp \
+    tests/host/test_frame_store.cpp modules/assets/frame_store.cpp \
     "${CANVAS_SRCS[@]}" "${ASSET_OBJS[@]}"
 
 run_case test_assets "${UI_INCLUDES[@]}" \
-    tests/host/test_assets.cpp main/assets.cpp main/frame_store.cpp \
+    tests/host/test_assets.cpp modules/assets/assets.cpp \
+    modules/assets/frame_store.cpp \
     "${CANVAS_SRCS[@]}" "${ASSET_OBJS[@]}"
 
 run_case test_ui_renderer "${UI_INCLUDES[@]}" "${QRCODE_INCLUDE[@]}" \
-    tests/host/test_ui_renderer.cpp main/ui_renderer.cpp main/ui_geometry.cpp \
-    main/assets.cpp main/frame_store.cpp main/glyph_font.cpp main/wall_clock.cpp \
-    main/time_settings.cpp main/portal_form.cpp \
+    tests/host/test_ui_renderer.cpp modules/ui/ui_renderer.cpp \
+    modules/ui/ui_geometry.cpp modules/assets/assets.cpp \
+    modules/assets/frame_store.cpp modules/assets/glyph_font.cpp \
+    modules/clock/wall_clock.cpp modules/clock/time_settings.cpp \
+    modules/core/portal_form.cpp \
     "${CANVAS_SRCS[@]}" "${QRCODE_OBJS[@]}" "${ASSET_OBJS[@]}" "$GLYPH_BLOB_OBJ"
 
 run_case test_glyph_font "${UI_INCLUDES[@]}" \
-    tests/host/test_glyph_font.cpp main/glyph_font.cpp \
+    tests/host/test_glyph_font.cpp modules/assets/glyph_font.cpp \
     "${CANVAS_SRCS[@]}" "$GLYPH_BLOB_OBJ"
 
 run_case test_time_settings tests/host/test_time_settings.cpp \
-    main/time_settings.cpp main/portal_form.cpp
+    modules/clock/time_settings.cpp modules/core/portal_form.cpp
 
-run_case test_wifi_core tests/host/test_wifi_core.cpp main/wifi_core.cpp
+run_case test_wifi_core tests/host/test_wifi_core.cpp modules/wifi/wifi_core.cpp
 
-run_case test_portal_form tests/host/test_portal_form.cpp main/portal_form.cpp
+run_case test_portal_form tests/host/test_portal_form.cpp \
+    modules/core/portal_form.cpp
 
-run_case test_captive_dns tests/host/test_captive_dns.cpp main/captive_dns.cpp
+run_case test_captive_dns tests/host/test_captive_dns.cpp \
+    modules/portal/captive_dns.cpp
 
 run_node_case portal_js_test tests/host/portal_js_test.mjs
 run_node_case time_portal_js_test tests/host/time_portal_js_test.mjs

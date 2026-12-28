@@ -1,20 +1,22 @@
-# Host tests (main/)
+# Host tests (modules/ + main/)
 
-These tests compile the pure modules and the `App` state machine of `main/` on the
-host (no ESP-IDF and no hardware). ESP-IDF adapters (`esp_platform.cpp`,
-`esp_ui_display.cpp`, `esp_clock.cpp`, `wifi_esp.cpp`, `portal_http.cpp`,
-`captive_dns_server.cpp`, `app_main.cpp`) are not
+These tests compile the pure modules and the `App` state machine of the
+self-developed `modules/` on the host (no ESP-IDF and no hardware). ESP-IDF
+adapters (`modules/app/esp_platform.cpp`, `modules/ui/esp_ui_display.cpp`,
+`modules/clock/esp_clock.cpp`, `modules/wifi/wifi_esp.cpp`,
+`modules/portal/portal_http.cpp`, `modules/portal/captive_dns_server.cpp`,
+`main/app_main.cpp`) are not
 compiled here; they are covered by `idf.py build` and
 must be checked on-device.
 
-Portal HTML templates live in `main/web/portal.html` and `main/web/time_portal.html`
+Portal HTML templates live in `modules/portal/web/portal.html` and `modules/portal/web/time_portal.html`
 (embedded via `EMBED_TXTFILES`); the JS tests below read those `.html` files directly.
 
 > 架构不变量、改动同步矩阵与提交前门禁见 [ARCHITECTURE_STANDARDS.md](../../ARCHITECTURE_STANDARDS.md)（§3/§4/§5/§10）。
 
 ## Run everything
 
-Requires `g++` / `gcc`, `node`, and fetched `managed_components/` (`idf.py reconfigure`
+Requires `g++` / `gcc`, `node`, `python3`, and fetched `managed_components/` (`idf.py reconfigure`
 or a prior `idf.py build`).
 
 ```bash
@@ -22,15 +24,25 @@ or a prior `idf.py build`).
 ```
 
 The script:
+- runs `python3 tools/check_component_boundaries.py` first: it parses
+  `modules/*/CMakeLists.txt`, `main/CMakeLists.txt`, and vendored
+  `components/*/CMakeLists.txt` include dirs, then fails closed if any
+  `modules/**` or `main/**` quoted include uses another component's header
+  without declaring `REQUIRES`/`PRIV_REQUIRES`, uses another component's
+  private header, or creates a dependency cycle (public headers may only
+  expose public `REQUIRES` dependencies);
 - exports a writable Zig cache (`ZIG_GLOBAL_CACHE_DIR`/`ZIG_LOCAL_CACHE_DIR`) and
   disables ccache (`CCACHE_DISABLE=1`);
 - is **fail-closed**: every suite is explicitly listed in `EXPECTED_SUITES` and
   invoked directly (no `if [[ -f ... ]]` skips); a missing/renamed test or a
   suite-list/count mismatch fails the run; add/remove a suite in the registry,
   the explicit run calls, and the table below together;
-- builds each suite with `-std=c++17 -Wall -Wextra -Werror` (including the real
-  `Canvas`/`font`, embedded `main/lightday.rle` + `main/ui.rle` +
-  `main/dashboard_glyphs.bin`, and the vendored qrcode C sources);
+- builds each suite with `-std=c++17 -Wall -Wextra -Werror` and shared
+  `modules/*/include` flags for convenience (component boundaries are enforced
+  separately by the check above; the IDF build remains the final authority on
+  ESP-IDF/managed dependencies), including the real
+  `Canvas`/`font`, embedded `modules/assets/lightday.rle` + `modules/assets/ui.rle` +
+  `modules/assets/dashboard_glyphs.bin`, and the vendored qrcode C sources);
 - runs the Node portal-JS state-machine tests (`portal_js_test.mjs`,
   `time_portal_js_test.mjs`);
 - writes temporary objects/binaries under `BUILD_DIR` (default
@@ -54,15 +66,15 @@ Suites (14 total):
 | `test_wifi_core` | Pure WiFi state machine: stored/pending/active credentials, boot/reconnect/post-drop 3 attempts, portal failure/save failure/start failure, cancel vs Connected race, stale GOT_IP/disconnect, connect-generation filtering, `ApplyStaConfig` failure retry, 180 s idle + 600 s hard cap, 20 s timeout, 1.5 s reconnect-ack fallback, reconnect/forget/shutdown transitions. |
 | `test_portal_form` | Strict form parsing (exact keys, percent decoding, NUL/malformed rejection), SSID 1..32 / password 0 or 8..64, JSON escaping/status output. |
 | `test_captive_dns` | DNS reply builder: A answer 192.168.4.1, AAAA/HTTPS NODATA, EDNS/NS/AR dropped, RD copy/RA, compression pointers, malformed/QR/opcode/QDCOUNT rejection. |
-| `portal_js_test` | Extracts the `<script>` from `main/web/portal.html` and runs it in Node `vm` with fake DOM/fetch/clock: setup/connecting polling, connected stops, failed clears busy + retry, `/connect` error handling, scan error visibility, portal-gone, transient `/status` retries, tab links/placeholders/safety. |
-| `time_portal_js_test` | Extracts the `<script>` from `main/web/time_portal.html` and runs it in Node `vm`: template placeholders/tabs/safety, custom `.pick` dropdown open/select/close, save → poll `/time/status` → `SAVED` locks form, apply error unlocks retry, POST/network errors, local NTP1 validation, optional NTP2, timeout/closed states, transient `/time/status` retries. |
+| `portal_js_test` | Extracts the `<script>` from `modules/portal/web/portal.html` and runs it in Node `vm` with fake DOM/fetch/clock: setup/connecting polling, connected stops, failed clears busy + retry, `/connect` error handling, scan error visibility, portal-gone, transient `/status` retries, tab links/placeholders/safety. |
+| `time_portal_js_test` | Extracts the `<script>` from `modules/portal/web/time_portal.html` and runs it in Node `vm`: template placeholders/tabs/safety, custom `.pick` dropdown open/select/close, save → poll `/time/status` → `SAVED` locks form, apply error unlocks retry, POST/network errors, local NTP1 validation, optional NTP2, timeout/closed states, transient `/time/status` retries. |
 
 ## Manual pure-module compile
 
 ```bash
 export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-cache CCACHE_DISABLE=1
-g++ -std=c++17 -Wall -Wextra -Werror -I main -I tests/host/stubs \
-  tests/host/test_wall_clock.cpp main/wall_clock.cpp -o /tmp/test_wall_clock && /tmp/test_wall_clock
+g++ -std=c++17 -Wall -Wextra -Werror -I tests/host/stubs -I modules/clock/include \
+  tests/host/test_wall_clock.cpp modules/clock/wall_clock.cpp -o /tmp/test_wall_clock && /tmp/test_wall_clock
 ```
 
 `tests/host/stubs/` contains C/C++ dual-compatible `esp_err.h` / `esp_log.h` and
@@ -77,7 +89,7 @@ expects `dashboard_glyphs.bin`. Create objects from copies named exactly
 
 ```bash
 mkdir -p /tmp/inkstick-host-assets
-cp main/lightday.rle main/ui.rle main/dashboard_glyphs.bin /tmp/inkstick-host-assets/
+cp modules/assets/lightday.rle modules/assets/ui.rle modules/assets/dashboard_glyphs.bin /tmp/inkstick-host-assets/
 (cd /tmp/inkstick-host-assets && ld -r -b binary -o lightday_blob.o lightday.rle && ld -r -b binary -o ui_blob.o ui.rle && ld -r -b binary -o dashboard_glyphs_blob.o dashboard_glyphs.bin)
 ```
 
@@ -90,11 +102,14 @@ for f in qrcodegen esp_qrcode_wrapper esp_qrcode_main; do
     -I managed_components/espressif__qrcode/include -I managed_components/espressif__qrcode \
     -c managed_components/espressif__qrcode/$f.c -o /tmp/$f.o
 done
-g++ -std=c++17 -Wall -Wextra -Werror -I main -I tests/host/stubs \
+g++ -std=c++17 -Wall -Wextra -Werror -I tests/host/stubs \
   -I components/sticky_hal/ui -I managed_components/espressif__qrcode/include \
-  tests/host/test_ui_renderer.cpp main/ui_renderer.cpp main/ui_geometry.cpp \
-  main/assets.cpp main/frame_store.cpp main/glyph_font.cpp main/wall_clock.cpp \
-  main/time_settings.cpp main/portal_form.cpp \
+  -I modules/core/include -I modules/clock/include \
+  -I modules/assets/include -I modules/ui/include \
+  tests/host/test_ui_renderer.cpp modules/ui/ui_renderer.cpp modules/ui/ui_geometry.cpp \
+  modules/assets/assets.cpp modules/assets/frame_store.cpp modules/assets/glyph_font.cpp \
+  modules/clock/wall_clock.cpp modules/clock/time_settings.cpp \
+  modules/core/portal_form.cpp \
   components/sticky_hal/ui/canvas.cpp components/sticky_hal/ui/font.cpp \
   /tmp/qrcodegen.o /tmp/esp_qrcode_wrapper.o /tmp/esp_qrcode_main.o \
   /tmp/inkstick-host-assets/lightday_blob.o /tmp/inkstick-host-assets/ui_blob.o \
@@ -109,8 +124,8 @@ node tests/host/portal_js_test.mjs
 node tests/host/time_portal_js_test.mjs
 ```
 
-The templates are `main/web/portal.html` / `main/web/time_portal.html`; embedding and
-placeholder rules are in [main/web/README.md](../../main/web/README.md). The
+The templates are `modules/portal/web/portal.html` / `modules/portal/web/time_portal.html`; embedding and
+placeholder rules are in [modules/portal/web/README.md](../../modules/portal/web/README.md). The
 `EMBED_TXTFILES` linker symbols are covered by `idf.py build` (host tests do not link
 the HTML blobs).
 

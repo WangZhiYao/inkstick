@@ -1,8 +1,9 @@
 #pragma once
 
 // Accessor for the WiFi captive portal page. The page source of truth is
-// main/web/portal.html, embedded into the firmware with EMBED_TXTFILES (see
-// main/CMakeLists.txt) and exposed here as a string_view over flash .rodata.
+// modules/portal/web/portal.html, embedded into the firmware with
+// EMBED_TXTFILES (see modules/portal/CMakeLists.txt) and exposed here as a
+// string_view over flash .rodata.
 //
 // portal_http.cpp substitutes {{AP_SSID}}, {{AP_PASSWORD}} and {{PORTAL_URL}}
 // before sending; nothing here logs or reveals the home Wi-Fi password. Keep
@@ -10,7 +11,7 @@
 // URL) in sync with wifi_types.h / DESIGN.md.
 //
 // Page script state machine (covered by tests/host/portal_js_test.mjs, which
-// reads main/web/portal.html directly):
+// reads modules/portal/web/portal.html directly):
 //   - initial load scans networks and polls /status;
 //   - setup/connecting keep polling every second, connected stops polling and
 //     disables the button, failed stops polling, shows status.error and unlocks

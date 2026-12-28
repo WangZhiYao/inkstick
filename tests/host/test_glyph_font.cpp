@@ -1,5 +1,5 @@
 // Host tests for the pre-rendered Bebas/Oswald glyph atlas used by the DASHBOARD
-// page (main/glyph_font.cpp + main/dashboard_glyphs.bin).
+// page (modules/assets/glyph_font.cpp + modules/assets/dashboard_glyphs.bin).
 
 #include <cstdint>
 #include <cstdio>

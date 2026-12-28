@@ -1,11 +1,11 @@
-# components
+# components — vendored 驱动与板级组件
 
-inkstick 的板级驱动层与 vendored 第三方组件。
+本目录只存放从上游提取的板级驱动层与 vendored 第三方组件（`seeed_epaper` / `gt911` / `pcf8563` / `bq27220` / `button` / `debug_logging` / `sticky_hal`）；inkstick 自研业务组件在独立的 [`modules/`](../modules/README.md) 组件根目录，两者都通过顶层 `CMakeLists.txt` 的 `EXTRA_COMPONENT_DIRS` 参与构建。
 
 本目录的官方驱动提取自 [Seeed-Projects/OSHW-reTerminal-Sticky](https://github.com/Seeed-Projects/OSHW-reTerminal-Sticky)，基线为 commit `7b47ebe`；上游采用 MIT 许可，全文见 `OSHW-reTerminal-Sticky-LICENSE`。`sticky_hal` 提取自上游 `examples/esp-idf/dashboard/main/`，并包含为 inkstick 做的本地补丁（见下表）。各组件沿用上游许可：`button` 保留其自身的 `button/license.txt`，其他组件目录内如有单独声明文件，以目录内文件为准。
 
 > [!IMPORTANT]
-> 业务逻辑优先放在 `main/`。确需修改本目录时保持改动最小，并在「本地补丁」中登记；同步上游后重新运行主机测试与 `idf.py build`。
+> 业务逻辑放在自研组件（`modules/`）中，`main/` 只保留组合根 `app_main.cpp`。vendored 驱动目录保持零改动；确需修改时保持改动最小，并在「本地补丁」中登记；同步上游后重新运行主机测试与 `idf.py build`。
 
 ## 组件
 
@@ -66,9 +66,9 @@ board_init() → sticky_sht40_init(bus) → sticky_display_init()（创建 SPI2�
 | `seeed_epaper/CMakeLists.txt` | `REQUIRES driver` → `REQUIRES esp_driver_gpio esp_driver_spi` | ESP-IDF v6.1.1 不再由 `driver` 传递 gpio/spi 头文件；上游按 v5.4 编写 |
 | `sticky_hal/ui/font.{h,cpp}` | 5×7 字格扩为 5×9，`FontGlyph.columns` 改为 `uint16_t`；重画 `g j p q y , ;` 等 7 个字形 | 为下延部（baseline row 6 以下）留出 rows 7–8，避免尾钩被压平 |
 | `sticky_hal/app_event.{h,cpp}` | 从上游 `app/app_event.*` 提取并扩展：`AppEventTap` 随事件携带坐标；busy gate 丢弃处理期间的 Tap/Refresh/导航；`app_event_set_busy()` 按 epoch 使排队旧输入失效；深睡请求优先并使更早输入失效；`app_event_cancel_sleep()` 只清标志、保留队列 | 电子纸刷新 1–2 s，避免刷新期间双击/排队输入在下一页重放，以及长按 AI 打开 POWER 菜单后误执行旧点击 |
-| `sticky_hal/devices/sticky_touch.{h,cpp}` | 滑动改为原始方向 `SwipeLeft` / `SwipeRight`；新增 Tap（按下点坐标，单轴漂移 `< 24 px`）；保留 `sticky_touch_get_last_tap()` 兼容接口 | 滑动方向由 `main/ui_geometry.cpp` 按当前版式映射；Tap 取按下点，避免松手前手指滚动误触邻行 |
-| `sticky_hal/devices/sticky_buzzer.{h,cpp}` | 在 `sticky_buzzer_beep()`（2400 Hz / 60 ms）外新增 `sticky_buzzer_tap()`（3000 Hz / 16 ms）与 `sticky_buzzer_key()`（2000 Hz / 28 ms） | 供 `main/sound.*` 按 SOUND 开关统一调用 |
-| `sticky_hal/devices/sticky_rtc.{h,cpp}` | 新增 `sticky_rtc_set_time()`：按 PCF8563 0x02..0x08 写 UTC（BCD、清 VL、读回校验） | 供 SNTP 同步回调使用；`main/` 不再调用 `sticky_rtc_initialize_time()` 的 demo epoch 逻辑 |
+| `sticky_hal/devices/sticky_touch.{h,cpp}` | 滑动改为原始方向 `SwipeLeft` / `SwipeRight`；新增 Tap（按下点坐标，单轴漂移 `< 24 px`）；保留 `sticky_touch_get_last_tap()` 兼容接口 | 滑动方向由 `modules/ui/ui_geometry.cpp` 按当前版式映射；Tap 取按下点，避免松手前手指滚动误触邻行 |
+| `sticky_hal/devices/sticky_buzzer.{h,cpp}` | 在 `sticky_buzzer_beep()`（2400 Hz / 60 ms）外新增 `sticky_buzzer_tap()`（3000 Hz / 16 ms）与 `sticky_buzzer_key()`（2000 Hz / 28 ms） | 供 `modules/sound/sound.cpp` 按 SOUND 开关统一调用 |
+| `sticky_hal/devices/sticky_rtc.{h,cpp}` | 新增 `sticky_rtc_set_time()`：按 PCF8563 0x02..0x08 写 UTC（BCD、清 VL、读回校验） | 供 SNTP 同步回调使用；自研应用层不再调用 `sticky_rtc_initialize_time()` 的 demo epoch 逻辑 |
 | `sticky_hal/devices/sticky_power.{h,cpp}` | 新增 `sticky_power_power_off()`：等 AI 松开 → 关外设轨 → 置 0 `PWR_HOLD` / `PWR_LOCK` → 配 AI 低电平唤醒后进入深睡 | 实现电池供电下的真关机；原 `sticky_power_enter_deep_sleep()` 保持锁存，仅深睡 |
 
 ## 同步上游

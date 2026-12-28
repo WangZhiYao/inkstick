@@ -49,7 +49,7 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-`sdkconfig` 与 `managed_components/` 不入库：首次构建会按 `main/idf_component.yml` 由组件管理器拉取 `espressif/qrcode` 等依赖并生成配置。
+`sdkconfig` 与 `managed_components/` 不入库：首次构建会按各组件的 `idf_component.yml` 由组件管理器拉取依赖并生成配置（`modules/ui/idf_component.yml` 声明配网二维码用的 `espressif/qrcode`；`components/button/idf_component.yml` 声明其构建依赖 `cmake_utilities`）。
 
 > [!TIP]
 > 串口设备不同时替换 `/dev/ttyACM0`；烧录前请先关闭占用串口的 `idf.py monitor`。
@@ -62,7 +62,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 ./tests/host/run_tests.sh
 ```
 
-需要 `g++` / `gcc`、`node`，以及已拉取的 `managed_components/`（`idf.py reconfigure` 或先完成一次 `idf.py build`）。共 14 个 suite（fail-closed，缺测试或套件清单不一致会失败），临时产物默认写入 `/tmp/inkstick-host-tests`，可用 `BUILD_DIR` 覆盖。
+需要 `g++` / `gcc`、`node`、`python3`，以及已拉取的 `managed_components/`（`idf.py reconfigure` 或先完成一次 `idf.py build`）。共 14 个 suite（fail-closed，缺测试或套件清单不一致会失败；`run_tests.sh` 会先运行 `tools/check_component_boundaries.py` 校验组件依赖声明），临时产物默认写入 `/tmp/inkstick-host-tests`，可用 `BUILD_DIR` 覆盖。
 
 ## 操作
 
@@ -85,40 +85,33 @@ idf.py -p /dev/ttyACM0 flash monitor
 ## 项目结构
 
 ```text
-main/                    自研应用层
-  app_main.cpp           组合根：初始化顺序、NVS、装配 App
-  app.{h,cpp}            屏幕状态机、输入路由、刷新调度、电源流程
-  app_platform.h         应用 ↔ 硬件 port 接口
-  esp_platform.{h,cpp}   生产适配器（事件 / 传感器 / 蜂鸣器 / 电源 / 刷新）
-  app_types.h            Layout / Screen / InputEvent / AppView
-  ui_geometry.*          命中框、按钮矩形、坐标旋转与版式映射
-  ui_display.h / ui_renderer.* / esp_ui_display.cpp
-                         渲染器与 PSRAM 逻辑帧缓冲
-  assets* / frame_store.* / glyph_font.*
-                         内嵌 RLE 帧、帧号清单与 DASHBOARD 字形 atlas
-  wall_clock.* / time_settings.* / esp_clock.*
-                         时间有效性、时区 / NTP 配置、SNTP / RTC / NVS 适配
-  wifi_* / portal_* / captive_dns*
-                         WiFi 状态机、统一 setup portal 与 DNS
-  web/                   手机端 portal 页面模板（构建时嵌入）
-  sound.*                界面音效与 SOUND 开关
-  lightday.rle           彩蛋卡片帧（横竖各 26 帧）
-  ui.rle                 菜单 / 设置 / 电源 / 收尾页 / DASHBOARD 底图（52 帧）
-  dashboard_glyphs.bin   DASHBOARD 动态字形
-components/              vendored 驱动与 sticky_hal 板级驱动层
+main/                    组合根
+  app_main.cpp           初始化顺序、NVS、装配 App 并运行
+modules/                 自研应用组件（ESP-IDF component；公共头在各自 include/）
+  app/                   深 App 状态机与生产 EspPlatform 适配器
+  ui/                    视图契约（Layout / Screen / AppView）、命中几何、渲染器、PSRAM 逻辑帧
+  assets/                内嵌 RLE 帧（lightday.rle / ui.rle）、帧解码与 DASHBOARD 字形 atlas
+  clock/                 wall_clock / time_settings / Clock port / esp_clock（RTC / NVS / SNTP）
+  wifi/                  WifiService port / wifi_core 纯状态机 / wifi_esp 适配器
+  portal/                统一 setup portal（HTTP/DNS）+ web/*.html 网页模板（构建时嵌入）
+  core/                  共享纯类型（wifi_types）与 portal_form / portal_json
+  sound/                 界面音效与 SOUND 开关
+components/              vendored 驱动与板级驱动层（公共头见各自 include/）
+  seeed_epaper/ gt911/ pcf8563/ bq27220/ button/ debug_logging/ sticky_hal/
 tests/host/              主机测试、stub 与测试 runner
 docs/images/             README 界面预览（视觉板，直接解码固件内嵌帧与 glyph atlas 渲染）
 partitions.csv           分区表：nvs / phy_init / 4 MB factory app
 sdkconfig.defaults       目标、PSRAM、Flash 与 SNTP 配置基线
 ```
 
-驱动来源、本地补丁与上游同步方法记录在 [components/README.md](components/README.md)。
+自研组件拆分与依赖方向见 [modules/README.md](modules/README.md)，vendored 驱动来源/本地补丁/上游同步方法见 [components/README.md](components/README.md)，模块地图与架构取舍见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发提示
 
-- 新增 `main/*.cpp` 需登记到 `main/CMakeLists.txt`；手机端页面放在 `main/web/*.html`，通过 `EMBED_TXTFILES` 嵌入，不要在 C++ 里内联 HTML。
-- 命中框与按钮矩形统一在 `main/ui_geometry.cpp`，帧号统一在 `main/assets_manifest.h`；重排或新增预渲染帧时同步更新清单与主机测试。
-- 自研模块日志使用 `esp_log` 和 `ink.<模块>` 标签；修改 `main/` 后先跑 `./tests/host/run_tests.sh`，再执行 `idf.py build`；涉及硬件、驱动或电源流程的改动还需要在真机上确认启动日志与行为。
+- 新增自研代码放到对应 `modules/<模块>/`：公共头放 `include/`，源文件与 `CMakeLists.txt` 放组件根目录，并在 `idf_component_register` 里登记 `SRCS` / `REQUIRES` / `PRIV_REQUIRES`；如使用托管组件，在该组件的 `idf_component.yml` 声明（不要在 `main/` 声明）；`main/app_main.cpp` 只保留装配与初始化顺序。
+- 手机端页面放在 `modules/portal/web/*.html`，通过 `EMBED_TXTFILES` 嵌入，不要在 C++ 里内联 HTML。
+- 命中框与按钮矩形统一在 `modules/ui/ui_geometry.cpp`，帧号统一在 `modules/assets/include/assets_manifest.h`；重排或新增预渲染帧时同步更新清单与主机测试。
+- 自研模块日志使用 `esp_log` 和 `ink.<模块>` 标签；修改后先跑 `./tests/host/run_tests.sh`，再执行 `idf.py build`；涉及硬件、驱动或电源流程的改动还需要在真机上确认启动日志与行为。
 
 ## 已知限制
 
@@ -131,7 +124,7 @@ sdkconfig.defaults       目标、PSRAM、Flash 与 SNTP 配置基线
 
 Copyright 2026 inkstick contributors.
 
-- 本仓库自研部分（`main/`、`tests/`、文档等）采用 **Apache-2.0** 许可，全文见 [LICENSE](LICENSE)。
+- 本仓库自研部分（`main/`、`modules/`、`tests/`、文档等）采用 **Apache-2.0** 许可，全文见 [LICENSE](LICENSE)。
 - `components/` 中提取自 [OSHW-reTerminal-Sticky](https://github.com/Seeed-Projects/OSHW-reTerminal-Sticky) 的板级驱动与 `sticky_hal` 沿用上游 **MIT** 许可，全文见 [components/OSHW-reTerminal-Sticky-LICENSE](components/OSHW-reTerminal-Sticky-LICENSE)；`components/button` 沿用其 **Apache-2.0** 许可，见 [components/button/license.txt](components/button/license.txt)。
 - 通过 IDF Component Manager 引入的 `espressif/qrcode`、`espressif/cmake_utilities` 为 **Apache-2.0**；`managed_components/` 不入库，首次配置/构建时会随组件拉取其许可文件。
 - UI 字体 Russo One、Bebas Neue、Oswald 使用 **SIL Open Font License 1.1**；渲染脚本不把字体文件本身纳入仓库。

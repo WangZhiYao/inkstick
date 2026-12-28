@@ -1,5 +1,5 @@
 // Host test for the TIME settings portal page script in
-// main/web/time_portal.html (embedded into the firmware via EMBED_TXTFILES /
+// modules/portal/web/time_portal.html (embedded via EMBED_TXTFILES /
 // time_portal_page.h). Runs the extracted <script> in a Node vm with a fake
 // DOM/fetch/virtual clock.
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const pagePath = path.join(root, 'main/web/time_portal.html');
+const pagePath = path.join(root, 'modules/portal/web/time_portal.html');
 const source = fs.readFileSync(pagePath, 'utf8');
 
 function extractScript(text) {

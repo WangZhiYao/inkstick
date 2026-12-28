@@ -3,7 +3,7 @@
 // Build & run:
 //   ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-cache
 //   g++ -std=c++17 -Wall -Wextra -Werror -I main -I tests/host/stubs
-//   tests/host/test_wall_clock.cpp main/wall_clock.cpp -o /tmp/test_wall_clock
+//   tests/host/test_wall_clock.cpp modules/clock/wall_clock.cpp -o /tmp/test_wall_clock
 //   && /tmp/test_wall_clock
 
 #include <cstdint>

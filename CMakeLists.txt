@@ -7,7 +7,12 @@ set(IDF_TARGET "esp32s3" CACHE STRING "Target chip")
 # 板级驱动组件: 提取自 OSHW-reTerminal-Sticky
 # (seeed_epaper / gt911 / pcf8563 / bq27220 / button / debug_logging / sticky_hal)
 # 来源、许可与同步方法见 components/README.md
-list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/components")
+# 自研应用组件: inkstick 业务模块（core / clock / portal / wifi / assets / ui / sound / app）
+# 与 vendored 驱动分目录存放，说明见 modules/README.md
+list(APPEND EXTRA_COMPONENT_DIRS
+    "${CMAKE_CURRENT_LIST_DIR}/components"
+    "${CMAKE_CURRENT_LIST_DIR}/modules"
+)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(inkstick)

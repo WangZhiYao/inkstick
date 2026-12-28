@@ -1,4 +1,4 @@
-# main/web — portal 网页模板
+# modules/portal/web — portal 网页模板
 
 手机端 captive portal 页面的源码（单一事实来源）。固件没有文件系统分区：页面在构建时由
 `EMBED_TXTFILES` 嵌入 `.rodata`，由 `portal_page.h` / `time_portal_page.h` 的 `std::string_view`
@@ -21,12 +21,12 @@
 - **下拉菜单**：TIME 页的时区/刷新间隔使用自定义 `.pick`（按钮 + 列表 + 隐藏 input），
   不用原生 `<select>`，避免手机系统弹出白底/蓝色高亮菜单；选项由适配器生成 `.pick-item`
   按钮（带 `data-value`/`aria-selected`），选中后写回隐藏 input 并更新标签。
-- **不要再内联回 C++**：新增页面放 `main/web/<name>.html`，文件名保持唯一（IDF 用 basename
-  生成 linker symbol）；在 `main/CMakeLists.txt` 加 `EMBED_TXTFILES`，提供访问器并更新适配器、
+- **不要再内联回 C++**：新增页面放 `modules/portal/web/<name>.html`，文件名保持唯一（IDF 用 basename
+  生成 linker symbol）；在 `modules/portal/CMakeLists.txt` 加 `EMBED_TXTFILES`，提供访问器并更新适配器、
   JS 测试、文档。
 - **安全**：页面/脚本不得记录密码（`console`/storage/cookie 均禁止）；AP 密码只用
   `{{AP_PASSWORD}}` 占位符注入；SSID/密码保留原始字节（不 trim），仅做 URL 编码。
 - 改完跑 `./tests/host/run_tests.sh`（JS 状态机 + 占位符/安全断言）与 `idf.py build`；
   没有真机日志时按 `ARCHITECTURE_STANDARDS.md` IN-17 明确标注未验证项。
-- 视觉规则见 [DESIGN.md](../../DESIGN.md)（黑底白字、无圆角、无衬线大标题）；行为/错误/时序见
-  [INTERACTION.md](../../INTERACTION.md) §4.7 与 TIME SETUP 章节。
+- 视觉规则见 [DESIGN.md](../../../DESIGN.md)（黑底白字、无圆角、无衬线大标题）；行为/错误/时序见
+  [INTERACTION.md](../../../INTERACTION.md) §4.7 与 TIME SETUP 章节。

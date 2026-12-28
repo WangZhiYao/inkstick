@@ -1,8 +1,9 @@
 #pragma once
 
 // Accessor for the TIME settings captive portal page. The page source of truth
-// is main/web/time_portal.html, embedded into the firmware with EMBED_TXTFILES
-// (see main/CMakeLists.txt) and exposed here as a string_view over flash
+// is modules/portal/web/time_portal.html, embedded into the firmware with
+// EMBED_TXTFILES (see modules/portal/CMakeLists.txt) and exposed here as a
+// string_view over flash
 // .rodata.
 //
 // The unified setup portal adapter (portal_http.cpp) substitutes {{AP_SSID}},
@@ -12,7 +13,7 @@
 // custom .pick-item buttons (not native <option>s).
 //
 // Page script state machine (covered by tests/host/time_portal_js_test.mjs,
-// which reads main/web/time_portal.html directly):
+// which reads modules/portal/web/time_portal.html directly):
 //   - SAVE posts /time/save and then polls /time/status;
 //   - saved stops polling, locks the form and shows SAVED;
 //   - save_pending keeps polling with SAVING…;
