@@ -1,9 +1,7 @@
-// Host tests for the pure WiFi provisioning state machine (wifi_core.cpp).
+// Host tests for the pure WiFi/BLE provisioning state machine (wifi_core.cpp).
 //
-// The fake adapter below executes the core's actions and feeds back the few
-// asynchronous results (NVS save, connect-request failure, setup-service start
-// failure) exactly like wifi_esp.cpp does. Clock and activity timestamps are
-// fully controlled so timeouts/retries are deterministic.
+// The core is driven with explicit timestamps and synchronous action results
+// (SaveCredentials -> onSaveResult). No ESP-IDF dependencies.
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -38,7 +36,10 @@ int g_checks = 0;
 int g_failures = 0;
 
 constexpr int64_t kSec = 1000000LL;
-constexpr char kApSsid[] = "INKSTICK-ABC123";
+constexpr char kBleName[] = "INKSTICK-99151C";
+constexpr char kPin[] = "042317";
+constexpr char kToken[] =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 std::string show(const std::string &value)
 {
@@ -121,34 +122,32 @@ WifiCredentials creds(const std::string &ssid, const std::string &pass)
 }
 
 void checkInfo(const WifiInfo &info, WifiPhase phase, const std::string &ssid,
-               const std::string &ip, bool ap_active, const std::string &ap_ssid,
-               const std::string &error, const char *file, int line)
+               const std::string &ip, const std::string &error, const std::string &pin,
+               const char *file, int line)
 {
     ++g_checks;
     const bool ok = info.phase == phase && info.ssid == ssid && info.ip == ip &&
-                    info.ap_active == ap_active && info.ap_ssid == ap_ssid &&
-                    info.error == error;
+                    info.error == error && info.pin == pin && info.ble_name == kBleName;
     if (!ok) {
         ++g_failures;
         std::printf("FAIL %s:%d: unexpected WifiInfo\n", file, line);
-        std::printf("  got:  phase=%s ssid=%s ip=%s ap=%d ap_ssid=%s error=%s\n",
+        std::printf("  got:  phase=%s ssid=%s ip=%s error=%s pin=%s ble_name=%s\n",
                     wifi_phase_name(info.phase), show(info.ssid).c_str(),
-                    show(info.ip).c_str(), info.ap_active ? 1 : 0,
-                    show(info.ap_ssid).c_str(), show(info.error).c_str());
-        std::printf("  want: phase=%s ssid=%s ip=%s ap=%d ap_ssid=%s error=%s\n",
+                    show(info.ip).c_str(), show(info.error).c_str(), show(info.pin).c_str(),
+                    show(info.ble_name).c_str());
+        std::printf("  want: phase=%s ssid=%s ip=%s error=%s pin=%s ble_name=%s\n",
                     wifi_phase_name(phase), show(ssid).c_str(), show(ip).c_str(),
-                    ap_active ? 1 : 0, show(ap_ssid).c_str(), show(error).c_str());
+                    show(error).c_str(), show(pin).c_str(), show(kBleName).c_str());
     }
 }
 
-#define CHECK_INFO(info, phase, ssid, ip, ap_active, ap_ssid, error) \
-    checkInfo((info), (phase), (ssid), (ip), (ap_active), (ap_ssid), (error), __FILE__, \
-              __LINE__)
+#define CHECK_INFO(info, phase, ssid, ip, error, pin) \
+    checkInfo((info), (phase), (ssid), (ip), (error), (pin), __FILE__, __LINE__)
 
 WifiCore makeCore()
 {
     WifiCore core;
-    core.setApSsid(kApSsid);
+    core.setBleName(kBleName);
     return core;
 }
 
@@ -162,13 +161,13 @@ void driveToOffline(WifiCore &core, int64_t &t, const WifiCredentials &c)
     r = core.handleEvent(WifiEvent::disconnected(201), t);
     CHECK_EQ(r.notice, WN::RetryScheduled);
     t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
+    r = core.poll(t);
     CHECK_ACTIONS(r, AT::ConnectSta);
     t += kSec;
     r = core.handleEvent(WifiEvent::disconnected(201), t);
     CHECK_EQ(r.notice, WN::RetryScheduled);
     t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
+    r = core.poll(t);
     CHECK_ACTIONS(r, AT::ConnectSta);
     t += kSec;
     r = core.handleEvent(WifiEvent::disconnected(201), t);
@@ -178,1613 +177,1230 @@ void driveToOffline(WifiCore &core, int64_t &t, const WifiCredentials &c)
 }
 
 // Boot with stored credentials and get an IP -> Connected.
-void driveToConnected(WifiCore &core, int64_t &t, const WifiCredentials &c,
-                      const std::string &ip = "192.168.1.50")
+void driveToConnected(WifiCore &core, int64_t &t, const WifiCredentials &c)
 {
     WifiResult r = core.boot(t, c);
     CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
     t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp(ip), t);
+    WifiEvent got = WifiEvent::gotIp("192.168.1.42");
+    got.generation = core.connectGeneration();
+    r = core.handleEvent(got, t);
     CHECK_EQ(r.notice, WN::StaConnected);
-    CHECK_NO_ACTIONS(r);
-    t += kSec;
     CHECK_EQ(core.info().phase, WifiPhase::Connected);
 }
 
-// Start the portal from the current state and expect Setup.
-void driveToSetup(WifiCore &core, int64_t &t, bool expect_disconnect = false)
+// Start BLE and submit credentials -> BleConnecting.
+void driveToBleConnecting(WifiCore &core, int64_t &t, bool external_power,
+                          const std::string &ssid, const std::string &pass)
 {
-    WifiResult r = core.startSetup(t);
-    CHECK_EQ(r.notice, WN::SetupStarted);
-    if (expect_disconnect) {
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::StartSetupServices);
-    } else {
-        CHECK_ACTIONS(r, AT::StartSetupServices);
-    }
-    CHECK_EQ(core.info().phase, WifiPhase::Setup);
-    CHECK_EQ(core.info().ap_active, true);
-    CHECK_EQ(core.info().ap_ssid, std::string(kApSsid));
+    WifiResult r = core.startBleSetup(t, external_power, kPin);
+    CHECK_EQ(r.notice, WN::BleStarted);
+    CHECK_ACTIONS(r, AT::StartBleServices);
     t += kSec;
+    r = core.handleEvent(WifiEvent::bleCredReceived(ssid, pass), t);
+    CHECK_EQ(r.notice, WN::BleCredsAccepted);
+    CHECK_EQ(core.info().phase, WifiPhase::BleConnecting);
+}
+
+// BLE start -> creds -> BleConnected -> save success -> Connected (BLE kept).
+void driveToBleConnected(WifiCore &core, int64_t &t, bool external_power,
+                         const WifiCredentials &c, const std::string &ip,
+                         const std::string &token)
+{
+    driveToBleConnecting(core, t, external_power, c.ssid, c.password);
+    t += kSec;
+    WifiResult r = core.handleEvent(WifiEvent::bleConnected(ip, token), t);
+    const WifiAction *save = actionOf(r, AT::SaveCredentials);
+    CHECK(save != nullptr);
+    if (save != nullptr) {
+        CHECK_EQ(save->creds.ssid, c.ssid);
+        CHECK_EQ(save->creds.password, c.password);
+        CHECK_EQ(save->token, token);
+    }
+    CHECK_EQ(r.notice, WN::None);
+    t += 1000;
+    r = core.onSaveResult(true, t);
+    CHECK_EQ(r.notice, WN::StaConnected);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(core.info().phase, WifiPhase::Connected);
+    CHECK_EQ(core.info().ip, ip);
 }
 
 // ---------------------------------------------------------------------------
-// Boot
+// Regression: plain STA boot / retry / timeouts / initial failure
 // ---------------------------------------------------------------------------
 
 void testBootStoredAttemptsToOffline()
 {
     WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    int64_t t = 10 * kSec;
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
 
-    WifiResult r = core.boot(t, home);
-    CHECK_EQ(r.ok, true);
+    WifiResult r = core.boot(t, c);
+    CHECK(r.ok);
     CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(r.attempt, 1);
     CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
     const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == home);
-    CHECK_EQ(core.attemptNumber(), 1);
-    CHECK_EQ(core.maxAttempts(), 3);
-    CHECK_EQ(core.hasStoredCredentials(), true);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    CHECK_EQ(core.info().ap_ssid, std::string(""));
+    CHECK(apply != nullptr && apply->creds == c);
+    CHECK_EQ(core.connectGeneration(), static_cast<uint32_t>(2));
+    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", "", "");
 
-    // Attempt 1 fails -> retry 2 scheduled after the retry delay.
+    // Attempt 1 fails -> retry 2 scheduled, then started after backoff.
     t += kSec;
     r = core.handleEvent(WifiEvent::disconnected(201), t);
     CHECK_EQ(r.notice, WN::RetryScheduled);
     CHECK_EQ(r.attempt, 2);
     CHECK_NO_ACTIONS(r);
     CHECK_EQ(core.attemptNumber(), 2);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    CHECK_EQ(core.info().error, std::string(""));
+    CHECK_EQ(core.connectGeneration(), static_cast<uint32_t>(2));
 
-    // Retry must not fire early.
-    r = core.poll(t + kWifiRetryDelayUs - 1, 0);
+    t += kWifiRetryDelayUs - 1;
+    r = core.poll(t);
     CHECK_NO_ACTIONS(r);
     CHECK_EQ(r.notice, WN::None);
-    t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
+    t += 1;
+    r = core.poll(t);
     CHECK_EQ(r.notice, WN::None);
     CHECK_EQ(r.attempt, 2);
     CHECK_ACTIONS(r, AT::ConnectSta);
+    CHECK_EQ(core.connectGeneration(), static_cast<uint32_t>(3));
+    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", "", "");
 
     // Attempt 2 fails -> retry 3.
     t += kSec;
     r = core.handleEvent(WifiEvent::disconnected(201), t);
     CHECK_EQ(r.notice, WN::RetryScheduled);
     CHECK_EQ(r.attempt, 3);
-    CHECK_EQ(core.attemptNumber(), 3);
     t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
+    r = core.poll(t);
     CHECK_ACTIONS(r, AT::ConnectSta);
+    CHECK_EQ(core.connectGeneration(), static_cast<uint32_t>(4));
 
-    // Attempt 3 fails -> Offline, stored SSID retained, no IP, error explains.
+    // Attempt 3 fails -> exhausted, Offline with CONNECT error; no auto retry.
     t += kSec;
     r = core.handleEvent(WifiEvent::disconnected(201), t);
     CHECK_EQ(r.notice, WN::AttemptsExhausted);
     CHECK_EQ(r.attempt, 3);
     CHECK_NO_ACTIONS(r);
     CHECK_EQ(core.attemptNumber(), 0);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-               kWifiErrorConnect);
-
-    // No hidden fourth attempt.
-    r = core.poll(t + 100 * kSec, t + 100 * kSec);
+    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", kWifiErrorConnect, "");
+    t += 60 * kSec;
+    r = core.poll(t);
     CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-               kWifiErrorConnect);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(core.info().phase, WifiPhase::Offline);
 }
 
 void testBootConnectTimeoutsToOffline()
 {
     WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    const int64_t t0 = 5 * kSec;
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
 
-    WifiResult r = core.boot(t0, home);
+    WifiResult r = core.boot(t, c);
     CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
 
-    // Attempt 1: association/DHCP times out (no disconnect event arrives).
-    r = core.poll(t0 + kWifiConnectTimeoutUs - 1, 0);
+    t = kWifiConnectTimeoutUs - 1;
+    r = core.poll(t);
     CHECK_NO_ACTIONS(r);
-    r = core.poll(t0 + kWifiConnectTimeoutUs, 0);
+    CHECK_EQ(r.notice, WN::None);
+
+    t = kWifiConnectTimeoutUs;
+    r = core.poll(t);
     CHECK_EQ(r.notice, WN::ConnectTimeout);
     CHECK_EQ(r.attempt, 2);
     CHECK_ACTIONS(r, AT::DisconnectSta);
-    CHECK_EQ(core.attemptNumber(), 2);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-
-    // Retry attempt 2 starts after the delay.
-    const int64_t t1 = t0 + kWifiConnectTimeoutUs;
-    r = core.poll(t1 + kWifiRetryDelayUs, 0);
+    t += kWifiRetryDelayUs;
+    r = core.poll(t);
     CHECK_ACTIONS(r, AT::ConnectSta);
-    const int64_t t2 = t1 + kWifiRetryDelayUs;
-    // Timeout check is relative to the actual connect start (t2).
-    r = core.poll(t2 + kWifiConnectTimeoutUs - 1, 0);
-    CHECK_NO_ACTIONS(r);
-    r = core.poll(t2 + kWifiConnectTimeoutUs, 0);
+    CHECK_EQ(r.attempt, 2);
+    CHECK_EQ(core.attemptNumber(), 2);
+
+    t += kWifiConnectTimeoutUs;
+    r = core.poll(t);
     CHECK_EQ(r.notice, WN::ConnectTimeout);
     CHECK_EQ(r.attempt, 3);
     CHECK_ACTIONS(r, AT::DisconnectSta);
+    t += kWifiRetryDelayUs;
+    r = core.poll(t);
+    CHECK_ACTIONS(r, AT::ConnectSta);
     CHECK_EQ(core.attemptNumber(), 3);
 
-    // Attempt 3 times out -> Offline.
-    const int64_t t3 = t2 + kWifiConnectTimeoutUs;
-    r = core.poll(t3 + kWifiRetryDelayUs, 0);
-    CHECK_ACTIONS(r, AT::ConnectSta);
-    const int64_t t4 = t3 + kWifiRetryDelayUs;
-    r = core.poll(t4 + kWifiConnectTimeoutUs, 0);
+    t += kWifiConnectTimeoutUs;
+    r = core.poll(t);
     CHECK_EQ(r.notice, WN::ConnectTimeout);
     CHECK_EQ(r.attempt, 3);
     CHECK_ACTIONS(r, AT::DisconnectSta);
+    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", kWifiErrorConnect, "");
     CHECK_EQ(core.attemptNumber(), 0);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-               kWifiErrorConnect);
+    CHECK_NO_ACTIONS(core.poll(t + 60 * kSec));
 }
 
-void testBootWithoutCredentials()
+void testBootWithoutCredentialsAndInitFailed()
 {
     WifiCore core = makeCore();
-    int64_t t = 0;
-
-    WifiResult r = core.boot(t, WifiCredentials{});
-    CHECK_EQ(r.ok, true);
+    WifiResult r = core.boot(0, WifiCredentials{});
+    CHECK(r.ok);
     CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    CHECK_EQ(core.hasStoredCredentials(), false);
-    CHECK_EQ(core.attemptNumber(), 0);
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+    CHECK(!core.hasStoredCredentials());
 
-    // Nothing auto-connects, ever.
-    r = core.poll(t + 1000 * kSec, t + 1000 * kSec);
+    r = core.initFailed(creds("Stored", "password1"));
+    CHECK(!r.ok);
     CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-
-    // Stale events are ignored.
-    r = core.handleEvent(WifiEvent::disconnected(8), t + 1);
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(r.notice, WN::None);
-    r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 2);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-
-    // Reconnect without stored credentials is rejected and explains why.
-    r = core.reconnect(t + 3);
-    CHECK_EQ(r.ok, false);
-    CHECK_EQ(r.notice, WN::ReconnectRejected);
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(core.info().error, std::string(kWifiErrorNoCredentials));
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "",
-               kWifiErrorNoCredentials);
-}
-
-// ---------------------------------------------------------------------------
-// Setup portal start / cancel
-// ---------------------------------------------------------------------------
-
-void testPortalStartCancelFromNotConfigured()
-{
-    WifiCore core = makeCore();
-    int64_t t = 0;
-
-    driveToSetup(core, t);
-    CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-
-    // Idempotent while the portal is active.
-    WifiResult r = core.startSetup(t);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-
-    // Stale driver events from before the portal must not disturb Setup.
-    r = core.handleEvent(WifiEvent::disconnected(8), t);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-    r = core.handleEvent(WifiEvent::gotIp("10.9.9.9"), t);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-    CHECK_EQ(core.info().ip, std::string(""));
-
-    // Cancel tears down the portal and returns to NotConfigured.
-    r = core.cancelSetup();
-    CHECK_EQ(r.notice, WN::SetupCancelled);
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-
-    // Cancel is harmless once back in NotConfigured.
-    r = core.cancelSetup();
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(r.notice, WN::SetupCancelled);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-
-    // Stale GOT_IP after cancel is ignored.
-    r = core.handleEvent(WifiEvent::gotIp("10.1.1.1"), t + 1);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-}
-
-void testPortalStartCancelWithStoredAndConnected()
-{
-    const WifiCredentials home = creds("HomeNet", "password123");
-
-    // From Offline: Setup reports the stored target; cancel restores Offline.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        driveToSetup(core, t);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "HomeNet", "", true, kApSsid, "");
-        WifiResult r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::SetupCancelled);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-        CHECK_EQ(core.hasStoredCredentials(), true);
-    }
-
-    // From Connected: starting setup disconnects STA first; cancel -> Offline.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        driveToSetup(core, t, /*expect_disconnect=*/true);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "HomeNet", "", true, kApSsid, "");
-        WifiResult r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::SetupCancelled);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // From Connecting (boot auto-connect in flight): abort it, then Setup.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        WifiResult r = core.boot(t, home);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        t += kSec;
-        driveToSetup(core, t, /*expect_disconnect=*/true);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "HomeNet", "", true, kApSsid, "");
-        // Stale events from the aborted attempt are ignored.
-        r = core.handleEvent(WifiEvent::disconnected(8), t);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::gotIp("10.2.2.2"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "HomeNet", "", true, kApSsid, "");
-        r = core.cancelSetup();
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Setup timeouts: 180 s inactivity + 600 s hard cap
-// ---------------------------------------------------------------------------
-
-void testSetupInactivityTimeout()
-{
-    // NotConfigured -> timeout returns to NotConfigured, clears pending/IP.
-    {
-        WifiCore core = makeCore();
-        const int64_t start = 1 * kSec;
-        WifiResult r = core.startSetup(start);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-
-        // 179 s idle: still open.
-        r = core.poll(start + 179 * kSec, 0);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-
-        // 180 s idle: timeout.
-        r = core.poll(start + 180 * kSec, 0);
-        CHECK_EQ(r.notice, WN::SetupIdleTimeout);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-        CHECK_EQ(core.portalActive(), false);
-        CHECK_EQ(core.attemptNumber(), 0);
-
-        // Timers are cleared; polling later does nothing.
-        r = core.poll(start + 1000 * kSec, 0);
-        CHECK_NO_ACTIONS(r);
-    }
-
-    // Stored creds -> timeout returns to Offline with stored SSID.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        const int64_t start = t;
-        WifiResult r = core.startSetup(start);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-        r = core.poll(start + 180 * kSec, 0);
-        CHECK_EQ(r.notice, WN::SetupIdleTimeout);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // Any HTTP activity refreshes the idle timer: last request at t=100 s
-    // keeps the portal alive until t=280 s.
-    {
-        WifiCore core = makeCore();
-        WifiResult r = core.startSetup(0);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-        r = core.poll(100 * kSec, 100 * kSec);
-        CHECK_NO_ACTIONS(r);
-        r = core.poll(279 * kSec, 100 * kSec);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-        r = core.poll(280 * kSec, 100 * kSec);
-        CHECK_EQ(r.notice, WN::SetupIdleTimeout);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // A request at t=200 s moves the idle deadline to t=380 s (stays < 600 s).
-    {
-        WifiCore core = makeCore();
-        core.startSetup(0);
-        WifiResult r = core.poll(200 * kSec, 200 * kSec);
-        CHECK_NO_ACTIONS(r);
-        r = core.poll(379 * kSec, 200 * kSec);
-        CHECK_NO_ACTIONS(r);
-        r = core.poll(380 * kSec, 200 * kSec);
-        CHECK_EQ(r.notice, WN::SetupIdleTimeout);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-    }
-}
-
-void testSetupHardCapTimeout()
-{
-    // Activity keeps the idle timer fresh, but the 600 s cap still closes the
-    // portal even while the phone keeps polling /status.
-    {
-        WifiCore core = makeCore();
-        core.startSetup(0);
-        for (int64_t t = 60; t < 600; t += 60) {
-            WifiResult r = core.poll(t * kSec, t * kSec);
-            CHECK_NO_ACTIONS(r);
-            CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-        }
-        // 599 s: last activity at 599 -> idle 0 s, cap not reached.
-        WifiResult r = core.poll(599 * kSec, 599 * kSec);
-        CHECK_NO_ACTIONS(r);
-        // 600 s: idle is only 1 s but the hard cap fires.
-        r = core.poll(600 * kSec, 599 * kSec);
-        CHECK_EQ(r.notice, WN::SetupHardCapTimeout);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Hard cap with stored credentials -> Offline.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        core.startSetup(0);
-        WifiResult r = core.poll(600 * kSec, 599 * kSec);
-        CHECK_EQ(r.notice, WN::SetupHardCapTimeout);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // Hard cap while a portal STA attempt is in flight: timeout disconnects the
-    // attempt, tears down AP/portal, clears the pending credentials/IP and
-    // restores the previously stored SSID (not the attempted one).
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        const WifiCredentials other = creds("OtherNet", "otherpass99");
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        core.startSetup(0);
-        WifiResult r = core.poll(585 * kSec, 585 * kSec);  // activity at 585 s
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::portalConnect(other.ssid, other.password),
-                             585 * kSec);
-        CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "OtherNet", "", true, kApSsid, "");
-
-        r = core.poll(600 * kSec, 585 * kSec);
-        CHECK_EQ(r.notice, WN::SetupHardCapTimeout);
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-
-        // Late GOT_IP/disconnect from the aborted attempt are stale.
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.5"), 600 * kSec + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-        r = core.handleEvent(WifiEvent::disconnected(8), 600 * kSec + 2);
-        CHECK_NO_ACTIONS(r);
-
-        // Pending "OtherNet" was never committed: reconnect applies "HomeNet".
-        r = core.reconnect(601 * kSec);
-        CHECK_EQ(r.ok, true);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-        CHECK(apply != nullptr && apply->creds == home);
-        CHECK(apply != nullptr && apply->creds != other);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Portal credential attempts
-// ---------------------------------------------------------------------------
-
-void testPortalConnectFailureKeepsPortal()
-{
-    WifiCore core = makeCore();
-    int64_t t = 0;
-    driveToSetup(core, t);
-
-    const WifiCredentials bad = creds("WrongNet", "wrongpass1");
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect(bad.ssid, bad.password), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    CHECK_EQ(r.attempt, 1);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == bad);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "WrongNet", "", true, kApSsid, "");
-    CHECK_EQ(core.attemptNumber(), 1);
-
-    // A second submit while Connecting is ignored (busy).
-    r = core.handleEvent(WifiEvent::portalConnect("Second", "secondpass"), t + 1);
-    CHECK_EQ(r.notice, WN::PortalConnectIgnored);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "WrongNet", "", true, kApSsid, "");
-
-    // Failure -> Failed, portal stays open, attempted SSID kept for /status,
-    // error explains, no automatic retry loop.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(202), t);
-    CHECK_EQ(r.notice, WN::PortalAttemptFailed);
-    CHECK_EQ(r.attempt, 1);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "WrongNet", "", true, kApSsid,
-               kWifiErrorConnect);
-    CHECK_EQ(core.attemptNumber(), 0);
-    CHECK_EQ(core.portalActive(), true);
-
-    // No automatic loop: polls with fresh /status activity keep Failed.
-    for (int i = 0; i < 5; ++i) {
-        t += 10 * kSec;
-        r = core.poll(t, t);
-        CHECK_NO_ACTIONS(r);
-        CHECK_EQ(core.info().phase, WifiPhase::Failed);
-    }
-    // Still < 180 s idle since t? Use a quick poll; then verify idle still
-    // applies to Failed: after 180 s without requests the portal closes.
-    r = core.poll(t + 180 * kSec, t);
-    CHECK_EQ(r.notice, WN::SetupIdleTimeout);
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-
-    // Retry from Failed: a new submit starts a fresh single attempt (no loop).
-    {
-        WifiCore retry_core = makeCore();
-        int64_t t2 = 0;
-        driveToSetup(retry_core, t2);
-        WifiResult rr = retry_core.handleEvent(WifiEvent::portalConnect("Wrong", "badpass1"), t2);
-        CHECK_EQ(rr.notice, WN::PortalConnectAccepted);
-        t2 += kSec;
-        rr = retry_core.handleEvent(WifiEvent::disconnected(202), t2);
-        CHECK_EQ(rr.notice, WN::PortalAttemptFailed);
-        CHECK_EQ(retry_core.info().phase, WifiPhase::Failed);
-
-        t2 += kSec;
-        rr = retry_core.handleEvent(WifiEvent::portalConnect("Right", "goodpass1"), t2);
-        CHECK_EQ(rr.notice, WN::PortalConnectAccepted);
-        CHECK_ACTIONS(rr, AT::ApplyStaConfig, AT::ConnectSta);
-        const WifiAction *a2 = actionOf(rr, AT::ApplyStaConfig);
-        CHECK(a2 != nullptr && a2->creds == creds("Right", "goodpass1"));
-        CHECK_INFO(retry_core.info(), WifiPhase::Connecting, "Right", "", true, kApSsid, "");
-        CHECK_EQ(retry_core.attemptNumber(), 1);
-    }
-}
-
-void testPortalConnectFailureRestoresStored()
-{
-    // Previous stored credentials must never be overwritten by a failed portal
-    // attempt; cancelling returns to Offline with the stored SSID.
-    WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    const WifiCredentials attempt = creds("NewNet", "newpass99");
-    int64_t t = 0;
-    driveToOffline(core, t, home);
-    driveToSetup(core, t);
-
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect(attempt.ssid, attempt.password), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(15), t);
-    CHECK_EQ(r.notice, WN::PortalAttemptFailed);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "NewNet", "", true, kApSsid,
-               kWifiErrorConnect);
-
-    // Reconnect is rejected without stored creds... but here stored creds
-    // exist, so reconnect tears down the portal and retries "HomeNet".
-    r = core.reconnect(t + 1);
-    CHECK_EQ(r.ok, true);
-    CHECK_EQ(r.notice, WN::ReconnectRequested);
-    CHECK_ACTIONS(r, AT::StopSetupServices, AT::ApplyStaConfig, AT::ConnectSta);
-    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == home);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    CHECK_EQ(core.info().ap_active, false);
-    CHECK_EQ(core.info().ap_ssid, std::string(""));
-}
-
-void testPortalConnectSuccessSavesAndTearsDown()
-{
-    WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    int64_t t = 0;
-    driveToSetup(core, t);
-
-    // No SaveCredentials before an IP arrives.
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect(home.ssid, home.password), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    CHECK_EQ(actionOf(r, AT::SaveCredentials), nullptr);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", true, kApSsid, "");
-
-    // GOT_IP validates and requests the NVS save; IP is NOT exposed yet.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp("192.168.1.50"), t);
-    CHECK_EQ(r.notice, WN::None);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-    const WifiAction *save = actionOf(r, AT::SaveCredentials);
-    CHECK(save != nullptr && save->creds == home);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", true, kApSsid, "");
-    CHECK_EQ(core.info().ip, std::string(""));  // IP only in Connected
-
-    // Duplicate/late GOT_IP while the save is pending is ignored.
-    r = core.handleEvent(WifiEvent::gotIp("10.0.0.99"), t + 1);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", true, kApSsid, "");
-
-    // Save succeeds: commit pending -> stored/active, IP exposed, portal
-    // teardown emitted, phase Connected.
-    r = core.onSaveResult(true);
-    CHECK_EQ(r.notice, WN::StaConnected);
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.50", false, "", "");
-
-    // Stable while connected; duplicate GOT_IP ignored; no pending timers.
-    r = core.poll(t + 100 * kSec, 0);
-    CHECK_NO_ACTIONS(r);
-    r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 101 * kSec);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.50", false, "", "");
-
-    // Committed credentials are now the stored ones: reconnect uses HomeNet.
-    t += 102 * kSec;
-    r = core.reconnect(t);
-    CHECK_EQ(r.ok, true);
-    CHECK_ACTIONS(r, AT::DisconnectSta);
-    t += 1 * kSec;
-    r = core.handleEvent(WifiEvent::disconnected(8), t);
-    CHECK_EQ(r.notice, WN::None);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    const WifiAction *reapply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(reapply != nullptr && reapply->creds == home);
-}
-
-void testPortalConnectReplacesStoredCredentials()
-{
-    WifiCore core = makeCore();
-    const WifiCredentials old_creds = creds("OldNet", "oldpass99");
-    const WifiCredentials new_creds = creds("NewNet", "newpass99");
-    int64_t t = 0;
-    driveToOffline(core, t, old_creds);
-    driveToSetup(core, t);
-
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect(new_creds.ssid, new_creds.password), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp("192.168.4.77"), t);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-    r = core.onSaveResult(true);
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::Connected, "NewNet", "192.168.4.77", false, "", "");
-
-    // Post-connected drop now reconnects with NewNet, not OldNet.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(201), t);
-    CHECK_EQ(r.notice, WN::StaDropped);
-    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == new_creds);
-}
-
-void testSaveFailureKeepsPortalAndDoesNotCommit()
-{
-    WifiCore core = makeCore();
-    const WifiCredentials old_creds = creds("OldNet", "oldpass99");
-    const WifiCredentials new_creds = creds("NewNet", "newpass99");
-    int64_t t = 0;
-    driveToOffline(core, t, old_creds);
-    driveToSetup(core, t);
-
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect(new_creds.ssid, new_creds.password), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp("192.168.1.88"), t);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-
-    // NVS save failed: Failed + portal stays, error CREDENTIALS NOT SAVED,
-    // STA disconnected, IP cleared, attempted SSID visible, no commit.
-    r = core.onSaveResult(false);
-    CHECK_EQ(r.notice, WN::SaveFailed);
-    CHECK_ACTIONS(r, AT::DisconnectSta);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "NewNet", "", true, kApSsid,
-               kWifiErrorSave);
-    CHECK_EQ(core.portalActive(), true);
-    CHECK_EQ(core.attemptNumber(), 0);
-
-    // Late GOT_IP / disconnect while Failed are ignored (save failure is final
-    // for that attempt).
-    r = core.handleEvent(WifiEvent::gotIp("192.168.1.89"), t + 1);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "NewNet", "", true, kApSsid,
-               kWifiErrorSave);
-    r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "NewNet", "", true, kApSsid,
-               kWifiErrorSave);
-
-    // A retry from Failed is allowed; on success it commits the new creds.
-    r = core.handleEvent(WifiEvent::portalConnect(new_creds.ssid, new_creds.password), t + 3);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "NewNet", "", true, kApSsid, "");
-    t += 4 * kSec;
-    r = core.handleEvent(WifiEvent::gotIp("192.168.1.90"), t);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "NewNet", "", true, kApSsid, "");
-    r = core.onSaveResult(true);
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::Connected, "NewNet", "192.168.1.90", false, "", "");
-}
-
-void testSaveFailureCancelRestoresOldStored()
-{
-    WifiCore core = makeCore();
-    const WifiCredentials old_creds = creds("OldNet", "oldpass99");
-    const WifiCredentials new_creds = creds("NewNet", "newpass99");
-    int64_t t = 0;
-    driveToOffline(core, t, old_creds);
-    driveToSetup(core, t);
-
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect(new_creds.ssid, new_creds.password), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp("10.0.0.5"), t);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-    r = core.onSaveResult(false);
-    CHECK_EQ(r.notice, WN::SaveFailed);
-
-    // Cancel from Failed: old stored credentials remain in effect.
-    r = core.cancelSetup();
-    CHECK_EQ(r.notice, WN::SetupCancelled);
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "OldNet", "", false, "", "");
-
-    r = core.reconnect(t + 2);
-    CHECK_EQ(r.ok, true);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == old_creds);
-    CHECK(apply != nullptr && apply->creds != new_creds);
-}
-
-void testPortalSaveFailureWithoutStored()
-{
-    WifiCore core = makeCore();
-    int64_t t = 0;
-    driveToSetup(core, t);
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect("SomeNet", "somepass1"), t);
-    CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp("10.0.0.7"), t);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-    r = core.onSaveResult(false);
-    CHECK_EQ(r.notice, WN::SaveFailed);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "SomeNet", "", true, kApSsid,
-               kWifiErrorSave);
-    CHECK_EQ(core.hasStoredCredentials(), false);
-
-    // Cancel -> NotConfigured, empty SSID/IP, no stored creds.
-    r = core.cancelSetup();
-    CHECK_ACTIONS(r, AT::StopSetupServices);
-    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    r = core.reconnect(t + 5);
-    CHECK_EQ(r.ok, false);
-    CHECK_EQ(r.notice, WN::ReconnectRejected);
-}
-
-// ---------------------------------------------------------------------------
-// Cancel vs GOT_IP race / stale events
-// ---------------------------------------------------------------------------
-
-void testCancelVsGotIpRace()
-{
-    // Cancel processed while the portal attempt is still Connecting: the STA
-    // attempt is aborted and a GOT_IP that was queued afterwards is stale.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToSetup(core, t);
-        WifiResult r = core.handleEvent(WifiEvent::portalConnect(home.ssid, home.password), t);
-        CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-        t += kSec;
-
-        r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::SetupCancelled);
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-
-        // Stale GOT_IP + disconnect from the aborted attempt: ignored, never
-        // saved, never exposed as Connected, no IP.
-        r = core.handleEvent(WifiEvent::gotIp("192.168.1.50"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_EQ(actionOf(r, AT::SaveCredentials), nullptr);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-        r = core.poll(t + 200 * kSec, 0);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Cancel processed after Connected (save succeeded): safe no-op.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        WifiResult r = core.handleEvent(WifiEvent::portalConnect("HomeNet", "password123"), t);
-        CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-        t += kSec;
-        r = core.handleEvent(WifiEvent::gotIp("192.168.1.50"), t);
-        CHECK_ACTIONS(r, AT::SaveCredentials);
-        r = core.onSaveResult(true);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.50", false, "", "");
-
-        r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::CancelIgnoredConnected);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.50", false, "",
-                   "");
-        CHECK_EQ(core.hasStoredCredentials(), true);
-    }
-
-    // Cancel during boot auto-connect (no portal): abort attempt -> Offline.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        WifiResult r = core.boot(t, home);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        t += kSec;
-        r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::SetupCancelled);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-        // Stale GOT_IP from the aborted boot attempt ignored.
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // Cancel while Failed: portal closes, error cleared, stored SSID restored.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        driveToSetup(core, t);
-        WifiResult r = core.handleEvent(WifiEvent::portalConnect("BadNet", "badpass99"), t);
-        CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-        t += kSec;
-        r = core.handleEvent(WifiEvent::disconnected(202), t);
-        CHECK_EQ(r.notice, WN::PortalAttemptFailed);
-        CHECK_EQ(core.info().phase, WifiPhase::Failed);
-
-        r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::SetupCancelled);
-        CHECK_ACTIONS(r, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // Cancel while a reconnect is waiting for its disconnect ack: the ack that
-    // arrives later is stale and must not start an attempt.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.reconnect(t);
-        CHECK_EQ(r.ok, true);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-
-        r = core.cancelSetup();
-        CHECK_EQ(r.notice, WN::SetupCancelled);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-        r = core.poll(t + 10 * kSec, 0);
-        CHECK_NO_ACTIONS(r);
-    }
-}
-
-void testStaleEventsInEveryPhase()
-{
-    const WifiCredentials home = creds("HomeNet", "password123");
-
-    // Setup: stale GOT_IP and disconnect ignored (covered above), plus stale
-    // PortalConnect with a missing SSID ignored.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        WifiResult r = core.handleEvent(WifiEvent::portalConnect("", "password123"), t);
-        CHECK_EQ(r.notice, WN::PortalConnectIgnored);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-    }
-
-    // Failed: stale GOT_IP / disconnect ignored.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        core.handleEvent(WifiEvent::portalConnect("Bad", "badpass99"), t);
-        t += kSec;
-        core.handleEvent(WifiEvent::disconnected(202), t);
-        CHECK_EQ(core.info().phase, WifiPhase::Failed);
-        WifiResult r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Failed, "Bad", "", true, kApSsid,
-                   kWifiErrorConnect);
-    }
-
-    // Offline: stale events and duplicate disconnects ignored.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        WifiResult r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 1);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::disconnected(201), t + 2);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-                   kWifiErrorConnect);
-        CHECK_NO_ACTIONS(core.poll(t + 10 * kSec, 0));
-    }
-
-    // Connecting with a retry pending: duplicate disconnects are ignored and
-    // do not burn extra attempts.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        WifiResult r = core.boot(t, home);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        t += kSec;
-        r = core.handleEvent(WifiEvent::disconnected(201), t);
-        CHECK_EQ(r.notice, WN::RetryScheduled);
-        CHECK_EQ(core.attemptNumber(), 2);
-        r = core.handleEvent(WifiEvent::disconnected(201), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_EQ(r.notice, WN::None);
-        CHECK_EQ(core.attemptNumber(), 2);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        // Retry still fires once.
-        t += kWifiRetryDelayUs;
-        r = core.poll(t, 0);
-        CHECK_ACTIONS(r, AT::ConnectSta);
-        CHECK_EQ(r.attempt, 2);
-    }
-
-    // Connected: duplicate GOT_IP ignored; unrelated PortalConnect ignored.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.handleEvent(WifiEvent::gotIp("10.0.0.2"), t);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::portalConnect("Other", "otherpass1"), t + 1);
-        CHECK_EQ(r.notice, WN::PortalConnectIgnored);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.50", false, "",
-                   "");
-    }
-
-    // Reconnect ack: the first disconnect after reconnect() starts attempt 1;
-    // it is not counted as a failed attempt. A following GOT_IP wins cleanly.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.reconnect(t);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        t += 1 * kSec;
-        r = core.handleEvent(WifiEvent::disconnected(8), t);
-        CHECK_EQ(r.notice, WN::None);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        CHECK_EQ(core.attemptNumber(), 1);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        r = core.handleEvent(WifiEvent::gotIp("192.168.1.51"), t + 1);
-        CHECK_EQ(r.notice, WN::StaConnected);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.51", false, "",
-                   "");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Setup start failure rollback
-// ---------------------------------------------------------------------------
-
-void testSetupStartFailureRollback()
-{
-    // NotConfigured: rollback to NotConfigured, error SETUP FAILED, no creds.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        WifiResult r = core.startSetup(t);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-        CHECK_ACTIONS(r, AT::StartSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-
-        r = core.onSetupStartFailed();
-        CHECK_EQ(r.ok, false);
-        CHECK_EQ(r.notice, WN::SetupStartFailed);
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::RestoreStaMode);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "",
-                   kWifiErrorSetup);
-
-        // Stale GOT_IP after rollback ignored; a retry can start setup again.
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        r = core.startSetup(t + 2);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-        CHECK_ACTIONS(r, AT::StartSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "", "", true, kApSsid, "");
-    }
-
-    // Offline with stored creds: restore STA config, keep creds, phase Offline.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        WifiResult r = core.startSetup(t);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-        CHECK_ACTIONS(r, AT::StartSetupServices);
-        r = core.onSetupStartFailed();
-        CHECK_EQ(r.ok, false);
-        CHECK_EQ(r.notice, WN::SetupStartFailed);
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::RestoreStaMode, AT::ApplyStaConfig);
-        const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-        CHECK(apply != nullptr && apply->creds == home);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-                   kWifiErrorSetup);
-        CHECK_EQ(core.hasStoredCredentials(), true);
-
-        // Reconnect still works after rollback.
-        r = core.reconnect(t + 1);
-        CHECK_EQ(r.ok, true);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    }
-
-    // Connected: starting setup disconnects first; failure falls back to
-    // Offline with the stored SSID and no IP.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials home = creds("HomeNet", "password123");
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.startSetup(t);
-        CHECK_EQ(r.notice, WN::SetupStarted);
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::StartSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Setup, "HomeNet", "", true, kApSsid, "");
-
-        r = core.onSetupStartFailed();
-        CHECK_EQ(r.ok, false);
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::RestoreStaMode, AT::ApplyStaConfig);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-                   kWifiErrorSetup);
-    }
-
-    // Rollback without an active portal is rejected and changes nothing.
-    {
-        WifiCore core = makeCore();
-        WifiResult r = core.onSetupStartFailed();
-        CHECK_EQ(r.ok, false);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Reconnect / forget / shutdown
-// ---------------------------------------------------------------------------
-
-void testReconnectFromOfflineAndConnected()
-{
-    const WifiCredentials home = creds("HomeNet", "password123");
-
-    // From Offline: apply stored config + connect immediately.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        WifiResult r = core.reconnect(t);
-        CHECK_EQ(r.ok, true);
-        CHECK_EQ(r.notice, WN::ReconnectRequested);
-        CHECK_EQ(r.attempt, 1);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-        CHECK(apply != nullptr && apply->creds == home);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        CHECK_EQ(core.attemptNumber(), 1);
-
-        t += kSec;
-        r = core.handleEvent(WifiEvent::gotIp("192.168.1.60"), t);
-        CHECK_EQ(r.notice, WN::StaConnected);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.60", false, "",
-                   "");
-    }
-
-    // From Connected: disconnect first, wait for the ack, then reconnect.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home, "192.168.1.61");
-        WifiResult r = core.reconnect(t);
-        CHECK_EQ(r.ok, true);
-        CHECK_EQ(r.notice, WN::ReconnectRequested);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        CHECK_EQ(core.attemptNumber(), 0);
-
-        // No attempt before the ack arrives; the deadline has not elapsed.
-        r = core.poll(t + kWifiReconnectDisconnectTimeoutUs - 1, 0);
-        CHECK_NO_ACTIONS(r);
-
-        // Ack arrives -> fresh attempt 1 with stored credentials.
-        t += kSec;
-        r = core.handleEvent(WifiEvent::disconnected(8), t);
-        CHECK_EQ(r.notice, WN::None);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        CHECK_EQ(core.attemptNumber(), 1);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-
-        // GOT_IP completes the reconnect.
-        r = core.handleEvent(WifiEvent::gotIp("192.168.1.61"), t + 1);
-        CHECK_EQ(r.notice, WN::StaConnected);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.61", false, "",
-                   "");
-    }
-
-    // From Connected with a lost disconnect ack: bounded fallback starts
-    // attempt 1 after the reconnect deadline.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.reconnect(t);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        r = core.poll(t + kWifiReconnectDisconnectTimeoutUs - 1, 0);
-        CHECK_NO_ACTIONS(r);
-        r = core.poll(t + kWifiReconnectDisconnectTimeoutUs, 0);
-        CHECK_EQ(r.notice, WN::ReconnectDisconnectTimeout);
-        CHECK_EQ(r.attempt, 1);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        CHECK_EQ(core.attemptNumber(), 1);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    }
-
-    // From Connecting (boot attempt in flight): disconnect and wait for ack
-    // before restarting; the old attempt does not consume an attempt number.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        core.boot(t, home);
-        t += kSec;
-        WifiResult r = core.reconnect(t);
-        CHECK_EQ(r.ok, true);
-        CHECK_EQ(r.notice, WN::ReconnectRequested);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-        CHECK_EQ(core.attemptNumber(), 0);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        // Stale GOT_IP while waiting for the ack is ignored.
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        // Ack starts attempt 1.
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        CHECK_EQ(core.attemptNumber(), 1);
-    }
-
-    // Reconnect while a portal attempt is in flight: abort it, tear the portal
-    // down, wait for the disconnect ack, then reconnect with the stored creds.
-    {
-        WifiCore core = makeCore();
-        const WifiCredentials attempt = creds("NewNet", "newpass99");
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        driveToSetup(core, t);
-        WifiResult r = core.handleEvent(WifiEvent::portalConnect(attempt.ssid, attempt.password), t);
-        CHECK_EQ(r.notice, WN::PortalConnectAccepted);
-        t += kSec;
-        r = core.reconnect(t);
-        CHECK_EQ(r.ok, true);
-        CHECK_EQ(r.notice, WN::ReconnectRequested);
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::StopSetupServices);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-        CHECK_EQ(core.info().ap_active, false);
-        CHECK_EQ(core.info().ap_ssid, std::string(""));
-        CHECK_EQ(core.attemptNumber(), 0);
-
-        // Stale GOT_IP from the aborted portal attempt is ignored while waiting
-        // for the disconnect acknowledgement.
-        r = core.handleEvent(WifiEvent::gotIp("10.9.9.9"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-
-        // Disconnect ack starts attempt 1 with the stored credentials.
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-        CHECK_EQ(r.notice, WN::None);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-        CHECK(apply != nullptr && apply->creds == home);
-        CHECK(apply != nullptr && apply->creds != attempt);
-        CHECK_EQ(core.attemptNumber(), 1);
-        CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    }
-
-    // Reconnect attempts also retry 3 times total, then Offline.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        WifiResult r = core.reconnect(t);
-        CHECK_EQ(r.ok, true);
-        CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-        t += kSec;
-        r = core.handleEvent(WifiEvent::disconnected(201), t);
-        CHECK_EQ(r.notice, WN::RetryScheduled);
-        CHECK_EQ(r.attempt, 2);
-        t += kWifiRetryDelayUs;
-        r = core.poll(t, 0);
-        CHECK_ACTIONS(r, AT::ConnectSta);
-        t += kSec;
-        r = core.handleEvent(WifiEvent::disconnected(201), t);
-        CHECK_EQ(r.notice, WN::RetryScheduled);
-        CHECK_EQ(r.attempt, 3);
-        t += kWifiRetryDelayUs;
-        r = core.poll(t, 0);
-        CHECK_ACTIONS(r, AT::ConnectSta);
-        t += kSec;
-        r = core.handleEvent(WifiEvent::disconnected(201), t);
-        CHECK_EQ(r.notice, WN::AttemptsExhausted);
-        CHECK_EQ(r.attempt, 3);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-                   kWifiErrorConnect);
-    }
-}
-
-void testForgetClearsStateAndConfig()
-{
-    const WifiCredentials home = creds("HomeNet", "password123");
-
-    // Connected: disconnect + clear config, NotConfigured, empty everything.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.forget();
-        CHECK_EQ(r.ok, true);
-        CHECK_EQ(r.notice, WN::CredentialsForgotten);
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::ClearStaConfig);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-        CHECK_EQ(core.hasStoredCredentials(), false);
-
-        // Stale events after forget are ignored; reconnect is impossible.
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-        CHECK_NO_ACTIONS(r);
-        r = core.reconnect(t + 3);
-        CHECK_EQ(r.ok, false);
-        CHECK_EQ(r.notice, WN::ReconnectRejected);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "",
-                   kWifiErrorNoCredentials);
-        r = core.poll(t + 100 * kSec, 0);
-        CHECK_NO_ACTIONS(r);
-    }
-
-    // Offline: only ClearStaConfig (no disconnect needed).
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        WifiResult r = core.forget();
-        CHECK_EQ(r.notice, WN::CredentialsForgotten);
-        CHECK_ACTIONS(r, AT::ClearStaConfig);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Portal Failed: stop setup services + clear config; attempted SSID gone.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        core.handleEvent(WifiEvent::portalConnect("BadNet", "badpass99"), t);
-        t += kSec;
-        core.handleEvent(WifiEvent::disconnected(202), t);
-        CHECK_EQ(core.info().phase, WifiPhase::Failed);
-        WifiResult r = core.forget();
-        CHECK_EQ(r.notice, WN::CredentialsForgotten);
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::ClearStaConfig);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Portal Connecting: stop services, disconnect in-flight attempt, clear.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        core.handleEvent(WifiEvent::portalConnect("SomeNet", "somepass1"), t);
-        t += kSec;
-        CHECK_EQ(core.info().phase, WifiPhase::Connecting);
-        WifiResult r = core.forget();
-        CHECK_EQ(r.notice, WN::CredentialsForgotten);
-        CHECK_ACTIONS(r, AT::DisconnectSta, AT::StopSetupServices, AT::ClearStaConfig);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.2"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Setup (idle): stop services + clear, no disconnect.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        WifiResult r = core.forget();
-        CHECK_EQ(r.notice, WN::CredentialsForgotten);
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::ClearStaConfig);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Adapter-side NVS erase failure: state/credentials stay; error explains.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        core.noteError(kWifiErrorForgetFailed);
-        CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.50", false, "",
-                   kWifiErrorForgetFailed);
-        CHECK_EQ(core.hasStoredCredentials(), true);
-        // Credentials still usable: reconnect works.
-        WifiResult r = core.reconnect(t + 1);
-        CHECK_EQ(r.ok, true);
-        CHECK_ACTIONS(r, AT::DisconnectSta);
-    }
-}
-
-void testShutdown()
-{
-    const WifiCredentials home = creds("HomeNet", "password123");
-
-    // Portal active: stop setup services + stop driver, idempotent.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToOffline(core, t, home);
-        driveToSetup(core, t);
-        WifiResult r = core.shutdown();
-        CHECK_EQ(r.ok, true);
-        CHECK_EQ(r.notice, WN::Shutdown);
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::StopWifiDriver);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-        CHECK_EQ(core.portalActive(), false);
-
-        r = core.shutdown();
-        CHECK_NO_ACTIONS(r);
-        r = core.poll(t + 100 * kSec, t + 100 * kSec);
-        CHECK_NO_ACTIONS(r);
-        // Terminal: events and commands do nothing after shutdown.
-        r = core.handleEvent(WifiEvent::gotIp("10.0.0.1"), t + 1);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::disconnected(8), t + 2);
-        CHECK_NO_ACTIONS(r);
-        r = core.handleEvent(WifiEvent::portalConnect("X", "12345678"), t + 3);
-        CHECK_NO_ACTIONS(r);
-        r = core.startSetup(t + 4);
-        CHECK_EQ(r.ok, false);
-        CHECK_NO_ACTIONS(r);
-        r = core.reconnect(t + 5);
-        CHECK_EQ(r.ok, false);
-        CHECK_NO_ACTIONS(r);
-        r = core.forget();
-        CHECK_EQ(r.ok, false);
-        CHECK_NO_ACTIONS(r);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // Connected: only stop driver; state falls back to Offline with stored SSID.
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToConnected(core, t, home);
-        WifiResult r = core.shutdown();
-        CHECK_ACTIONS(r, AT::StopWifiDriver);
-        CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "", "");
-    }
-
-    // NotConfigured: only stop driver; stays NotConfigured.
-    {
-        WifiCore core = makeCore();
-        core.setApSsid(kApSsid);
-        core.boot(0, WifiCredentials{});
-        WifiResult r = core.shutdown();
-        CHECK_ACTIONS(r, AT::StopWifiDriver);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-
-    // Portal Connecting: stop setup services + stop driver (driver stop tears
-    // down the in-flight attempt; no separate DisconnectSta needed).
-    {
-        WifiCore core = makeCore();
-        int64_t t = 0;
-        driveToSetup(core, t);
-        core.handleEvent(WifiEvent::portalConnect("SomeNet", "somepass1"), t);
-        t += kSec;
-        WifiResult r = core.shutdown();
-        CHECK_ACTIONS(r, AT::StopSetupServices, AT::StopWifiDriver);
-        CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", false, "", "");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Post-connected drop auto-reconnect
-// ---------------------------------------------------------------------------
-
-void testPostConnectedDropReconnectThreeAttempts()
-{
-    WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    int64_t t = 0;
-    driveToConnected(core, t, home, "192.168.1.50");
-
-    // Link drops: attempt 1 starts immediately, IP cleared, stored SSID kept.
-    WifiResult r = core.handleEvent(WifiEvent::disconnected(200), t);
-    CHECK_EQ(r.notice, WN::StaDropped);
-    CHECK_EQ(r.attempt, 1);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == home);
-    CHECK_EQ(core.attemptNumber(), 1);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-
-    // Attempt 1 fails -> retry 2 after delay.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(200), t);
-    CHECK_EQ(r.notice, WN::RetryScheduled);
-    CHECK_EQ(r.attempt, 2);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-    // Duplicate disconnect during the retry delay does not burn attempt 3.
-    r = core.handleEvent(WifiEvent::disconnected(200), t + 1);
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(core.attemptNumber(), 2);
-    t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
-    CHECK_ACTIONS(r, AT::ConnectSta);
-
-    // Attempt 2 fails -> retry 3.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(200), t);
-    CHECK_EQ(r.notice, WN::RetryScheduled);
-    CHECK_EQ(r.attempt, 3);
-    t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
-    CHECK_ACTIONS(r, AT::ConnectSta);
-
-    // Attempt 3 fails -> Offline after 3 attempts, no IP, stored SSID retained.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(200), t);
-    CHECK_EQ(r.notice, WN::AttemptsExhausted);
-    CHECK_EQ(r.attempt, 3);
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(core.attemptNumber(), 0);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-               kWifiErrorConnect);
-
-    // No further auto-reconnect.
-    r = core.poll(t + 100 * kSec, t + 100 * kSec);
-    CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-               kWifiErrorConnect);
-}
-
-void testPostConnectedDropRecoversAndResetsAttempts()
-{
-    WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    int64_t t = 0;
-    driveToConnected(core, t, home, "192.168.1.50");
-
-    // Drop -> attempt 1 fails -> retry attempt 2 -> GOT_IP recovers.
-    WifiResult r = core.handleEvent(WifiEvent::disconnected(200), t);
-    CHECK_EQ(r.notice, WN::StaDropped);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(200), t);
-    CHECK_EQ(r.notice, WN::RetryScheduled);
-    t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
-    CHECK_ACTIONS(r, AT::ConnectSta);
-    t += kSec;
-    r = core.handleEvent(WifiEvent::gotIp("192.168.1.77"), t);
-    CHECK_EQ(r.notice, WN::StaConnected);
-    CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.77", false, "", "");
-    CHECK_EQ(core.attemptNumber(), 0);
-
-    // A later drop starts a fresh episode at attempt 1 of 3.
-    t += kSec;
-    r = core.handleEvent(WifiEvent::disconnected(8), t);
-    CHECK_EQ(r.notice, WN::StaDropped);
-    CHECK_EQ(r.attempt, 1);
-    CHECK_EQ(core.attemptNumber(), 1);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
+    CHECK_INFO(core.info(), WifiPhase::Offline, "Stored", "", kWifiErrorSetup, "");
+    CHECK(core.hasStoredCredentials());
+
+    r = core.initFailed(WifiCredentials{});
+    CHECK(!r.ok);
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", kWifiErrorSetup, "");
+
+    core.noteError("CUSTOM ERROR");
+    CHECK_EQ(core.info().error, std::string("CUSTOM ERROR"));
+    CHECK_EQ(core.info().phase, WifiPhase::NotConfigured);
 }
 
 void testApplyConfigFailureReappliesOnRetry()
 {
-    // A synchronous esp_wifi_set_config() failure must not be merged with a
-    // connect failure: retry 2/3 must re-send ApplyStaConfig before ConnectSta,
-    // while a plain connect failure only re-sends ConnectSta.
     WifiCore core = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    int64_t t = 10 * kSec;
-    WifiResult r = core.boot(t, home);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    CHECK_EQ(core.attemptNumber(), 1);
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
 
+    core.boot(t, c);
     t += kSec;
-    r = core.onConnectActionFailed(t, true);
+    WifiResult r = core.onConnectActionFailed(t, true);
     CHECK_EQ(r.notice, WN::RetryScheduled);
     CHECK_EQ(r.attempt, 2);
     CHECK_NO_ACTIONS(r);
-    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", false, "", "");
-
     t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
+    r = core.poll(t);
     CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    CHECK_EQ(r.attempt, 2);
-    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == home);
+    CHECK(actionOf(r, AT::ApplyStaConfig) != nullptr &&
+          actionOf(r, AT::ApplyStaConfig)->creds == c);
 
-    // A connect-request failure (config already applied) only sends ConnectSta.
     t += kSec;
     r = core.onConnectActionFailed(t, false);
     CHECK_EQ(r.notice, WN::RetryScheduled);
-    CHECK_EQ(r.attempt, 3);
     t += kWifiRetryDelayUs;
-    r = core.poll(t, 0);
+    r = core.poll(t);
     CHECK_ACTIONS(r, AT::ConnectSta);
-    CHECK_EQ(r.attempt, 3);
 
-    // Third config failure exhausts attempts.
     t += kSec;
-    r = core.onConnectActionFailed(t, true);
+    r = core.onConnectActionFailed(t, false);
     CHECK_EQ(r.notice, WN::AttemptsExhausted);
-    CHECK_EQ(r.attempt, 3);
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(core.attemptNumber(), 0);
-    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", false, "",
-               kWifiErrorConnect);
+    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", kWifiErrorConnect, "");
 
-    // Portal: a synchronous config failure goes to Failed with the portal kept
-    // and no automatic retry loop; a new /connect re-applies its own config.
-    WifiCore portal = makeCore();
-    int64_t pt = 20 * kSec;
-    driveToSetup(portal, pt);
-    r = portal.handleEvent(WifiEvent::portalConnect("OldNet", "oldpass123"), pt);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    r = portal.onConnectActionFailed(pt, true);
-    CHECK_EQ(r.notice, WN::PortalAttemptFailed);
+    // Not in flight any more: ignored.
+    r = core.onConnectActionFailed(t, false);
     CHECK_NO_ACTIONS(r);
-    CHECK_INFO(portal.info(), WifiPhase::Failed, "OldNet", "", true, kApSsid,
-               kWifiErrorConnect);
-    r = portal.poll(pt + 100 * kSec, pt + 100 * kSec);
-    CHECK_NO_ACTIONS(r);
-    r = portal.handleEvent(WifiEvent::portalConnect("NewNet", "newpass123"), pt + 101 * kSec);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    apply = actionOf(r, AT::ApplyStaConfig);
-    CHECK(apply != nullptr && apply->creds == creds("NewNet", "newpass123"));
+    CHECK_EQ(r.notice, WN::None);
 }
 
-void testStaleDriverEventsRejectedByGeneration()
+// ---------------------------------------------------------------------------
+// BLE session commands
+// ---------------------------------------------------------------------------
+
+void testBleStartRejectionsAndIdempotency()
 {
-    // Late GOT_IP from a failed portal attempt must not be accepted for a newer
-    // attempt: driver events carry the connect generation stamped at enqueue.
+    // Allowed from NotConfigured; idempotent while the session is active.
     WifiCore core = makeCore();
     int64_t t = 0;
-    driveToSetup(core, t);
-    WifiResult r = core.handleEvent(WifiEvent::portalConnect("OldNet", "oldpass123"), t);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    const uint32_t old_gen = core.connectGeneration();
-    CHECK(old_gen != 0);
+    WifiResult r = core.startBleSetup(t, false, kPin);
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::BleStarted);
+    CHECK_ACTIONS(r, AT::StartBleServices);
+    CHECK(core.bleActive());
+    CHECK_INFO(core.info(), WifiPhase::BleSetup, "", "", "", kPin);
 
-    WifiEvent disc = WifiEvent::disconnected(202);
-    disc.generation = old_gen;
-    r = core.handleEvent(disc, t + kSec);
-    CHECK_EQ(r.notice, WN::PortalAttemptFailed);
-    CHECK_INFO(core.info(), WifiPhase::Failed, "OldNet", "", true, kApSsid,
-               kWifiErrorConnect);
-
-    r = core.handleEvent(WifiEvent::portalConnect("NewNet", "newpass123"), t + 2 * kSec);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    const uint32_t new_gen = core.connectGeneration();
-    CHECK(new_gen != old_gen);
-    CHECK_EQ(core.info().phase, WifiPhase::Connecting);
-
-    WifiEvent old_ip = WifiEvent::gotIp("10.0.0.9");
-    old_ip.generation = old_gen;
-    r = core.handleEvent(old_ip, t + 3 * kSec);
+    // Idempotent: no new actions/notice and no activity/timer reset.
+    t = 100 * kSec;
+    r = core.startBleSetup(t, false, "999999");
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::None);
     CHECK_NO_ACTIONS(r);
+    CHECK_EQ(core.info().pin, std::string(kPin));
+    // The idle deadline still runs from the original start (t=0).
+    r = core.poll(kBleIdleTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleIdleTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+    CHECK(!core.bleActive());
+
+    // Allowed from Offline (stored credentials exist).
+    WifiCore offline = makeCore();
+    int64_t ot = 0;
+    driveToOffline(offline, ot, creds("HomeNet", "secret123"));
+    r = offline.startBleSetup(ot, true, kPin);
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::BleStarted);
+    CHECK_EQ(offline.info().phase, WifiPhase::BleSetup);
+    CHECK_EQ(offline.info().ssid, std::string(""));
+    CHECK_EQ(offline.info().error, std::string(""));
+
+    // Rejected from Connecting: CONNECT IN PROGRESS, no state change.
+    WifiCore connecting = makeCore();
+    int64_t ct = 0;
+    connecting.boot(ct, creds("HomeNet", "secret123"));
+    r = connecting.startBleSetup(ct, false, kPin);
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::BleStartRejected);
+    CHECK_NO_ACTIONS(r);
+    CHECK(!connecting.bleActive());
+    CHECK_INFO(connecting.info(), WifiPhase::Connecting, "HomeNet", "", kWifiErrorBusy, "");
+
+    // Rejected from Connected: FORGET WIFI FIRST.
+    WifiCore connected = makeCore();
+    int64_t nt = 0;
+    driveToConnected(connected, nt, creds("HomeNet", "secret123"));
+    r = connected.startBleSetup(nt, false, kPin);
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::BleStartRejected);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(connected.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42",
+               kWifiErrorForgetFirst, "");
+
+    // Rejected while Connected in the token-grace tail: the session stays up.
+    WifiCore grace = makeCore();
+    int64_t gt = 0;
+    driveToBleConnected(grace, gt, false, creds("NewNet", "newpass1"), "10.0.0.5", kToken);
+    r = grace.startBleSetup(gt, false, kPin);
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::BleStartRejected);
+    CHECK_NO_ACTIONS(r);
+    CHECK(grace.bleActive());
+    CHECK_INFO(grace.info(), WifiPhase::Connected, "NewNet", "10.0.0.5",
+               kWifiErrorForgetFirst, kPin);
+
+    // Idempotent in BleFailed (session + PIN kept for retry).
+    WifiCore failed = makeCore();
+    int64_t ft = 0;
+    driveToBleConnecting(failed, ft, false, "NewNet", "newpass1");
+    ft += kSec;
+    failed.handleEvent(WifiEvent::bleCredFailed(), ft);
+    CHECK_EQ(failed.info().phase, WifiPhase::BleFailed);
+    r = failed.startBleSetup(ft, false, "111111");
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(failed.info().pin, std::string(kPin));
+    CHECK_EQ(failed.info().phase, WifiPhase::BleFailed);
+}
+
+void testBleStartFailureRollback()
+{
+    // With stored credentials -> Offline + SETUP FAILED.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
+    driveToOffline(core, t, c);
+    WifiResult r = core.startBleSetup(t, false, kPin);
+    CHECK_EQ(r.notice, WN::BleStarted);
+    r = core.onBleStartFailed();
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::BleStartFailed);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK(!core.bleActive());
+    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", kWifiErrorSetup, "");
+    CHECK(core.hasStoredCredentials());
+
+    // Without stored credentials -> NotConfigured.
+    WifiCore fresh = makeCore();
+    fresh.startBleSetup(0, false, kPin);
+    r = fresh.onBleStartFailed();
+    CHECK(!r.ok);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", kWifiErrorSetup, "");
+
+    // No active session: no-op failure.
+    r = fresh.onBleStartFailed();
+    CHECK(!r.ok);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+}
+
+void testBleCancelSetup()
+{
+    // From BleSetup (NotConfigured): stop BLE only.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    core.startBleSetup(t, false, kPin);
+    t += kSec;
+    WifiResult r = core.cancelSetup();
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::BleCancelled);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK(!core.bleActive());
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // From BleSetup (stored): back to Offline with the stored SSID.
+    WifiCore stored = makeCore();
+    int64_t st = 0;
+    driveToOffline(stored, st, creds("HomeNet", "secret123"));
+    stored.startBleSetup(st, false, kPin);
+    r = stored.cancelSetup();
+    CHECK_EQ(r.notice, WN::BleCancelled);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(stored.info(), WifiPhase::Offline, "HomeNet", "", "", "");
+    CHECK(stored.hasStoredCredentials());
+
+    // From BleConnecting: stop BLE, then disconnect the in-flight STA.
+    WifiCore connecting = makeCore();
+    int64_t ct = 0;
+    driveToBleConnecting(connecting, ct, false, "NewNet", "newpass1");
+    r = connecting.cancelSetup();
+    CHECK_EQ(r.notice, WN::BleCancelled);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
+    CHECK_INFO(connecting.info(), WifiPhase::NotConfigured, "", "", "", "");
+    CHECK(!connecting.bleActive());
+
+    // From BleFailed: only stop BLE (no connect in flight).
+    WifiCore failed = makeCore();
+    int64_t ft = 0;
+    driveToBleConnecting(failed, ft, false, "NewNet", "newpass1");
+    failed.handleEvent(WifiEvent::bleCredFailed(), ft + kSec);
+    CHECK_EQ(failed.info().phase, WifiPhase::BleFailed);
+    r = failed.cancelSetup();
+    CHECK_EQ(r.notice, WN::BleCancelled);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(failed.info(), WifiPhase::NotConfigured, "", "", "", "");
+    CHECK_EQ(failed.info().error, std::string(""));
+
+    // Connected (token grace): safe no-op, session stays up.
+    WifiCore grace = makeCore();
+    int64_t gt = 0;
+    driveToBleConnected(grace, gt, false, creds("NewNet", "newpass1"), "10.0.0.5", kToken);
+    r = grace.cancelSetup();
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::CancelIgnoredConnected);
+    CHECK_NO_ACTIONS(r);
+    CHECK(grace.bleActive());
+    CHECK_INFO(grace.info(), WifiPhase::Connected, "NewNet", "10.0.0.5", "", kPin);
+
+    // No BLE session: must not disturb plain Connecting / Offline states.
+    WifiCore plain = makeCore();
+    int64_t pt = 0;
+    plain.boot(pt, creds("HomeNet", "secret123"));
+    pt += kSec;
+    plain.handleEvent(WifiEvent::disconnected(201), pt);
+    // retry_pending in Connecting; cancelSetup is a no-op.
+    r = plain.cancelSetup();
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(plain.info().phase, WifiPhase::Connecting);
+    CHECK_EQ(plain.attemptNumber(), 2);
+
+    WifiCore offline = makeCore();
+    int64_t ot = 0;
+    driveToOffline(offline, ot, creds("HomeNet", "secret123"));
+    r = offline.cancelSetup();
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(offline.info(), WifiPhase::Offline, "HomeNet", "", kWifiErrorConnect, "");
+}
+
+// ---------------------------------------------------------------------------
+// BLE provisioning events
+// ---------------------------------------------------------------------------
+
+void testBleCredReceived()
+{
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    core.startBleSetup(t, false, kPin);
+    t += kSec;
+    WifiResult r = core.handleEvent(WifiEvent::bleCredReceived("HomeNet", "secret123"), t);
+    CHECK_EQ(r.notice, WN::BleCredsAccepted);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(core.info(), WifiPhase::BleConnecting, "HomeNet", "", "", kPin);
+    CHECK_EQ(core.connectGeneration(), static_cast<uint32_t>(1));
+
+    // Empty SSID is ignored.
+    r = core.handleEvent(WifiEvent::bleCredReceived("", "secret123"), t);
+    CHECK_EQ(r.notice, WN::BleCredsIgnored);
+    CHECK_EQ(core.info().phase, WifiPhase::BleConnecting);
+    CHECK_EQ(core.info().ssid, std::string("HomeNet"));
+
+    // Retry after failure: accepted again in the same session.
+    t += kSec;
+    r = core.handleEvent(WifiEvent::bleCredFailed(), t);
+    CHECK_EQ(r.notice, WN::BleCredFailed);
+    CHECK_EQ(core.info().phase, WifiPhase::BleFailed);
+    CHECK_INFO(core.info(), WifiPhase::BleFailed, "", "", kWifiErrorConnect, kPin);
+    t += kSec;
+    r = core.handleEvent(WifiEvent::bleCredReceived("OtherNet", "otherpass"), t);
+    CHECK_EQ(r.notice, WN::BleCredsAccepted);
+    CHECK_INFO(core.info(), WifiPhase::BleConnecting, "OtherNet", "", "", kPin);
+
+    // Once Connected (token grace), new credentials are ignored.
+    WifiCore grace = makeCore();
+    int64_t gt = 0;
+    driveToBleConnected(grace, gt, false, creds("NewNet", "newpass1"), "10.0.0.5", kToken);
+    r = grace.handleEvent(WifiEvent::bleCredReceived("Evil", "evilpass"), gt);
+    CHECK_EQ(r.notice, WN::BleCredsIgnored);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(grace.info().phase, WifiPhase::Connected);
+    CHECK_EQ(grace.info().ssid, std::string("NewNet"));
+
+    // No active BLE session: ignored with explicit notice.
+    WifiCore idle = makeCore();
+    r = idle.handleEvent(WifiEvent::bleCredReceived("HomeNet", "secret123"), 0);
+    CHECK_EQ(r.notice, WN::BleCredsIgnored);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(idle.info(), WifiPhase::NotConfigured, "", "", "", "");
+}
+
+void testBleCredFailed()
+{
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    driveToBleConnecting(core, t, false, "HomeNet", "secret123");
+    t += kSec;
+    WifiResult r = core.handleEvent(WifiEvent::bleCredFailed(), t);
+    CHECK_EQ(r.notice, WN::BleCredFailed);
+    CHECK_ACTIONS(r, AT::ResetBleProvisioningState);
+    CHECK_INFO(core.info(), WifiPhase::BleFailed, "", "", kWifiErrorConnect, kPin);
+    CHECK(core.bleActive());
+
+    // Accepted even from BleSetup (invalid credentials filtered by adapter).
+    WifiCore setup = makeCore();
+    int64_t st = 0;
+    setup.startBleSetup(st, false, kPin);
+    r = setup.handleEvent(WifiEvent::bleCredFailed(), st + kSec);
+    CHECK_EQ(r.notice, WN::BleCredFailed);
+    CHECK_ACTIONS(r, AT::ResetBleProvisioningState);
+    CHECK_INFO(setup.info(), WifiPhase::BleFailed, "", "", kWifiErrorConnect, kPin);
+
+    // Ignored in Connected token grace.
+    WifiCore grace = makeCore();
+    int64_t gt = 0;
+    driveToBleConnected(grace, gt, false, creds("NewNet", "newpass1"), "10.0.0.5", kToken);
+    r = grace.handleEvent(WifiEvent::bleCredFailed(), gt);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(grace.info().phase, WifiPhase::Connected);
+    CHECK_EQ(grace.info().error, std::string(""));
+
+    // Ignored while BLE is inactive.
+    WifiCore idle = makeCore();
+    r = idle.handleEvent(WifiEvent::bleCredFailed(), 0);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(idle.info(), WifiPhase::NotConfigured, "", "", "", "");
+}
+
+void testBleConnectedSaveAndTokenGrace()
+{
+    // 30 s token timeout: stop BLE, stay Connected.
+    WifiCore timeout = makeCore();
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
+    driveToBleConnecting(timeout, t, false, c.ssid, c.password);
+    const uint32_t gen_before = timeout.connectGeneration();
+    t += kSec;
+    WifiResult r = timeout.handleEvent(WifiEvent::bleConnected("192.168.1.42", kToken), t);
+    CHECK_EQ(r.notice, WN::None);
+    const WifiAction *save = actionOf(r, AT::SaveCredentials);
+    CHECK(save != nullptr);
+    if (save != nullptr) {
+        CHECK(save->creds == c);
+        CHECK_EQ(save->token, std::string(kToken));
+    }
+    // Duplicate BleConnected while the save is pending is ignored.
+    WifiResult dup = timeout.handleEvent(WifiEvent::bleConnected("1.2.3.4", kToken), t);
+    CHECK_NO_ACTIONS(dup);
+    // IP is not exposed while saving.
+    CHECK_INFO(timeout.info(), WifiPhase::BleConnecting, "HomeNet", "", "", kPin);
+    t += 1000;
+    r = timeout.onSaveResult(true, t);
+    CHECK_EQ(r.notice, WN::StaConnected);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(timeout.connectGeneration(), gen_before + 1);
+    CHECK_INFO(timeout.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", kPin);
+    CHECK(timeout.bleActive());
+    CHECK(timeout.hasStoredCredentials());
+
+    // An online RECONNECT during the token-grace tail is rejected with a busy
+    // error; it must be cleared when BLE stops (no stale error on Connected).
+    r = timeout.reconnect(t);
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::ReconnectRejected);
+    CHECK_EQ(timeout.info().error, std::string(kWifiErrorBusy));
+
+    // 30 s without token: still Connected, BLE stops, PIN cleared.
+    t += kBleTokenTimeoutUs - 1;
+    r = timeout.poll(t);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK(timeout.bleActive());
+    t += 1;
+    r = timeout.poll(t);
+    CHECK_EQ(r.notice, WN::BleTokenTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK(!timeout.bleActive());
+    CHECK_INFO(timeout.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", "");
+    CHECK_EQ(timeout.info().error, std::string(""));
+    // No repeat notice afterwards; 500 ms stop delay does not apply.
+    r = timeout.poll(t + 10 * kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_INFO(timeout.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", "");
+
+    // After the grace ends, a real drop can trigger the normal reconnect.
+    WifiEvent drop = WifiEvent::disconnected(201);
+    drop.generation = timeout.connectGeneration();
+    r = timeout.handleEvent(drop, t + 11 * kSec);
+    CHECK_EQ(r.notice, WN::StaDropped);
+    CHECK_EQ(r.attempt, 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    CHECK(actionOf(r, AT::ApplyStaConfig)->creds == c);
+
+    // Token issued path: stop ~500 ms after the token is fetched.
+    WifiCore issued = makeCore();
+    int64_t it = 0;
+    driveToBleConnected(issued, it, false, creds("NewNet", "newpass1"), "10.0.0.5", kToken);
+    r = issued.handleEvent(WifiEvent::bleTokenIssued(), it);
+    CHECK_EQ(r.notice, WN::BleTokenIssued);
+    CHECK_NO_ACTIONS(r);
+    // Only reported once.
+    r = issued.handleEvent(WifiEvent::bleTokenIssued(), it + 1);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    it += kBleTokenStopDelayUs - 1;
+    r = issued.poll(it);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK(issued.bleActive());
+    it += 1;
+    r = issued.poll(it);
+    CHECK_EQ(r.notice, WN::BleTokenStop);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK(!issued.bleActive());
+    CHECK_INFO(issued.info(), WifiPhase::Connected, "NewNet", "10.0.0.5", "", "");
+    // The 30 s token timeout must not fire after a token was issued+stopped.
+    r = issued.poll(it + kBleTokenTimeoutUs + kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(issued.info().phase, WifiPhase::Connected);
+
+    // BleTokenIssued before save completes is ignored.
+    WifiCore pending = makeCore();
+    int64_t pt = 0;
+    driveToBleConnecting(pending, pt, false, "HomeNet", "secret123");
+    pending.handleEvent(WifiEvent::bleConnected("192.168.1.42", kToken), pt + 1);
+    r = pending.handleEvent(WifiEvent::bleTokenIssued(), pt + 2);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+}
+
+void testBleSaveFailure()
+{
+    // With old stored credentials: old creds must survive, BLE stops, STA drops.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    const WifiCredentials old_creds = creds("OldNet", "oldpass12");
+    driveToOffline(core, t, old_creds);
+    // Some error from the exhausted attempts; starting BLE clears it.
+    WifiResult r = core.startBleSetup(t, false, kPin);
+    CHECK_EQ(r.notice, WN::BleStarted);
+    CHECK_EQ(core.info().error, std::string(""));
+    t += kSec;
+    r = core.handleEvent(WifiEvent::bleCredReceived("NewNet", "newpass1"), t);
+    CHECK_EQ(r.notice, WN::BleCredsAccepted);
+    t += kSec;
+    r = core.handleEvent(WifiEvent::bleConnected("10.0.0.5", kToken), t);
+    CHECK(actionOf(r, AT::SaveCredentials) != nullptr);
+    t += 1000;
+    r = core.onSaveResult(false, t);
+    CHECK_EQ(r.notice, WN::SaveFailed);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
+    CHECK(!core.bleActive());
+    CHECK_INFO(core.info(), WifiPhase::Offline, "OldNet", "", kWifiErrorSave, "");
+    CHECK(core.hasStoredCredentials());
+
+    // Token grace timers are gone; no further token stop/notice.
+    r = core.poll(t + kBleTokenTimeoutUs + kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+
+    // The old credentials are still what reconnect() programs.
+    r = core.reconnect(t + 2 * kSec);
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::ReconnectRequested);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
+    CHECK(apply != nullptr && apply->creds == old_creds);
+
+    // Without any stored credentials: back to NotConfigured + save error.
+    WifiCore fresh = makeCore();
+    int64_t ft = 0;
+    driveToBleConnecting(fresh, ft, false, "NewNet", "newpass1");
+    ft += kSec;
+    fresh.handleEvent(WifiEvent::bleConnected("10.0.0.5", kToken), ft);
+    ft += 1000;
+    r = fresh.onSaveResult(false, ft);
+    CHECK_EQ(r.notice, WN::SaveFailed);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
+    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", kWifiErrorSave, "");
+    CHECK(!fresh.hasStoredCredentials());
+
+    // onSaveResult with no pending save is a no-op.
+    r = fresh.onSaveResult(false, ft);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(fresh.info().error, kWifiErrorSave);
+}
+
+void testBleSecureSessionAndActivity()
+{
+    // Secure session exempts idle, but the 600 s hard cap still applies.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    core.startBleSetup(t, false, kPin);
+    t = 100 * kSec;
+    WifiResult r = core.handleEvent(WifiEvent::bleSecureSession(), t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(core.info().phase, WifiPhase::BleSetup);
+
+    r = core.poll(t + kBleIdleTimeoutUs - 1);  // 279.999 s: idle would fire at 280 s
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    r = core.poll(kBleHardCapUs - 1);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK(core.bleActive());
+    r = core.poll(kBleHardCapUs);
+    CHECK_EQ(r.notice, WN::BleHardCapTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+    CHECK(!core.bleActive());
+
+    // Secure session starts at t=0: idle never fires, hard cap at 600 s.
+    WifiCore early = makeCore();
+    early.startBleSetup(0, false, kPin);
+    early.handleEvent(WifiEvent::bleSecureSession(), 0);
+    r = early.poll(kBleIdleTimeoutUs);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK(early.bleActive());
+    r = early.poll(kBleHardCapUs);
+    CHECK_EQ(r.notice, WN::BleHardCapTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+
+    // BleConnecting idle timeout: stop BLE then disconnect the STA attempt.
+    WifiCore connecting = makeCore();
+    int64_t ct = 0;
+    driveToBleConnecting(connecting, ct, false, "HomeNet", "secret123");
+    r = connecting.poll(ct + kBleIdleTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    r = connecting.poll(ct + kBleIdleTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleIdleTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
+    CHECK_INFO(connecting.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // BleFailed idle timeout: BLE stops, no disconnect action.
+    WifiCore failed = makeCore();
+    int64_t ft = 0;
+    driveToBleConnecting(failed, ft, false, "HomeNet", "secret123");
+    failed.handleEvent(WifiEvent::bleCredFailed(), ft);
+    r = failed.poll(ft + kBleIdleTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    r = failed.poll(ft + kBleIdleTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleIdleTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(failed.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // Failed credentials refresh activity for the idle timer.
+    WifiCore refresh = makeCore();
+    int64_t rt = 0;
+    driveToBleConnecting(refresh, rt, false, "HomeNet", "secret123");
+    refresh.handleEvent(WifiEvent::bleCredFailed(), rt + 100 * kSec);
+    r = refresh.poll(rt + 100 * kSec + kBleIdleTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    CHECK(refresh.bleActive());
+    r = refresh.poll(rt + 100 * kSec + kBleIdleTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleIdleTimeout);
+}
+
+void testBleTimeoutsUsbAndBattery()
+{
+    // Battery: 180 s idle even while still in BleSetup.
+    WifiCore battery = makeCore();
+    battery.startBleSetup(0, false, kPin);
+    WifiResult r = battery.poll(kBleIdleTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    r = battery.poll(kBleIdleTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleIdleTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(battery.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // USB: no idle / hard-cap timeout at all, even without a secure session.
+    WifiCore usb = makeCore();
+    usb.startBleSetup(0, true, kPin);
+    r = usb.poll(kBleHardCapUs + 1000 * kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK(usb.bleActive());
+    CHECK_INFO(usb.info(), WifiPhase::BleSetup, "", "", "", kPin);
+
+    // USB: token timeout still applies after a successful connection.
+    WifiCore usb_conn = makeCore();
+    int64_t t = 0;
+    driveToBleConnected(usb_conn, t, true, creds("HomeNet", "secret123"),
+                        "192.168.1.42", kToken);
+    r = usb_conn.poll(t + kBleTokenTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    r = usb_conn.poll(t + kBleTokenTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleTokenTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices);
+    CHECK_INFO(usb_conn.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", "");
+}
+
+// ---------------------------------------------------------------------------
+// Ownership / stale events / commands
+// ---------------------------------------------------------------------------
+
+void testBleDriverEventsIgnored()
+{
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    core.startBleSetup(t, false, kPin);
+    t += kSec;
+    WifiEvent got = WifiEvent::gotIp("1.2.3.4");
+    got.generation = core.connectGeneration();
+    WifiResult r = core.handleEvent(got, t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(core.info(), WifiPhase::BleSetup, "", "", "", kPin);
+
+    WifiEvent drop = WifiEvent::disconnected(201);
+    drop.generation = core.connectGeneration();
+    r = core.handleEvent(drop, t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(core.info(), WifiPhase::BleSetup, "", "", "", kPin);
+    // No retry/in-flight timers run while BLE owns the STA.
+    r = core.poll(t + 30 * kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(core.info().phase, WifiPhase::BleSetup);
+
+    // In BleConnecting the manager is connecting; driver events are ignored.
+    WifiCore connecting = makeCore();
+    int64_t ct = 0;
+    driveToBleConnecting(connecting, ct, false, "HomeNet", "secret123");
+    got.generation = connecting.connectGeneration();
+    r = connecting.handleEvent(got, ct + 1);
+    CHECK_NO_ACTIONS(r);
+    drop.generation = connecting.connectGeneration();
+    r = connecting.handleEvent(drop, ct + 2);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(connecting.info(), WifiPhase::BleConnecting, "HomeNet", "", "", kPin);
+}
+
+void testBleEventsIgnoredWhenInactive()
+{
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    WifiResult r = core.handleEvent(WifiEvent::bleSecureSession(), t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    r = core.handleEvent(WifiEvent::bleCredFailed(), t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    r = core.handleEvent(WifiEvent::bleConnected("1.2.3.4", kToken), t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    r = core.handleEvent(WifiEvent::bleTokenIssued(), t);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    r = core.handleEvent(WifiEvent::bleCredReceived("HomeNet", "secret123"), t);
+    CHECK_EQ(r.notice, WN::BleCredsIgnored);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // During a plain Connecting attempt too.
+    WifiCore plain = makeCore();
+    int64_t pt = 0;
+    plain.boot(pt, creds("HomeNet", "secret123"));
+    r = plain.handleEvent(WifiEvent::bleCredReceived("Other", "password1"), pt + 1);
+    CHECK_EQ(r.notice, WN::BleCredsIgnored);
+    r = plain.handleEvent(WifiEvent::bleSecureSession(), pt + 2);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(plain.info().phase, WifiPhase::Connecting);
+    CHECK_EQ(plain.info().ssid, std::string("HomeNet"));
+}
+
+void testStaleEventsAndGeneration()
+{
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
+    core.boot(t, c);
+    CHECK_EQ(core.connectGeneration(), static_cast<uint32_t>(2));
+
+    // Late GOT_IP from an older generation is ignored.
+    WifiEvent stale = WifiEvent::gotIp("10.0.0.1");
+    stale.generation = 1;
+    WifiResult r = core.handleEvent(stale, t + kSec);
+    CHECK_EQ(r.notice, WN::None);
     CHECK_EQ(core.info().phase, WifiPhase::Connecting);
     CHECK_EQ(core.info().ip, std::string(""));
 
-    WifiEvent new_ip = WifiEvent::gotIp("10.0.0.10");
-    new_ip.generation = new_gen;
-    r = core.handleEvent(new_ip, t + 4 * kSec);
-    CHECK_ACTIONS(r, AT::SaveCredentials);
-    const WifiAction *save = actionOf(r, AT::SaveCredentials);
-    CHECK(save != nullptr && save->creds == creds("NewNet", "newpass123"));
-
-    // Reconnect ack: duplicate disconnect from the old association is ignored
-    // after the ack already started attempt 1 with a new generation.
-    WifiCore rc = makeCore();
-    const WifiCredentials home = creds("HomeNet", "password123");
-    int64_t rt = 0;
-    driveToConnected(rc, rt, home, "192.168.1.50");
-    const uint32_t gen_before = rc.connectGeneration();
-    r = rc.reconnect(rt);
-    CHECK_ACTIONS(r, AT::DisconnectSta);
-    CHECK_EQ(rc.info().phase, WifiPhase::Connecting);
-
-    WifiEvent ack = WifiEvent::disconnected(200);
-    ack.generation = gen_before;
-    r = rc.handleEvent(ack, rt + kSec);
-    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
-    CHECK_EQ(rc.attemptNumber(), 1);
-    CHECK_EQ(rc.connectGeneration(), gen_before + 1);
-
-    WifiEvent dup = WifiEvent::disconnected(200);
-    dup.generation = gen_before;
-    r = rc.handleEvent(dup, rt + kSec + 1000);
-    CHECK_NO_ACTIONS(r);
-    CHECK_EQ(rc.attemptNumber(), 1);
-    CHECK_EQ(rc.info().phase, WifiPhase::Connecting);
-
-    WifiEvent ip = WifiEvent::gotIp("192.168.1.99");
-    ip.generation = rc.connectGeneration();
-    r = rc.handleEvent(ip, rt + 3 * kSec);
+    // Current generation (or unstamped 0) is accepted.
+    WifiEvent current = WifiEvent::gotIp("192.168.1.42");
+    current.generation = core.connectGeneration();
+    r = core.handleEvent(current, t + 2 * kSec);
     CHECK_EQ(r.notice, WN::StaConnected);
-    CHECK_INFO(rc.info(), WifiPhase::Connected, "HomeNet", "192.168.1.99", false, "", "");
+    CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", "");
+
+    // Stale disconnect is ignored.
+    WifiEvent old_drop = WifiEvent::disconnected(201);
+    old_drop.generation = 1;
+    r = core.handleEvent(old_drop, t + 3 * kSec);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(core.info().phase, WifiPhase::Connected);
+
+    // Duplicate disconnect with the current generation while in the retry
+    // delay is stale and must not burn another attempt.
+    WifiEvent drop = WifiEvent::disconnected(201);
+    drop.generation = core.connectGeneration();
+    r = core.handleEvent(drop, t + 4 * kSec);
+    CHECK_EQ(r.notice, WN::StaDropped);
+    CHECK_EQ(r.attempt, 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    r = core.handleEvent(drop, t + 4 * kSec + 1);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(core.attemptNumber(), 1);
+
+    // Unstamped (generation 0) lives in host tests only and is accepted.
+    WifiCore unstamped = makeCore();
+    unstamped.boot(0, c);
+    r = unstamped.handleEvent(WifiEvent::gotIp("10.1.1.1"), kSec);
+    CHECK_EQ(r.notice, WN::StaConnected);
+
+    // BLE save success bumps the generation; old driver events are stale.
+    WifiCore ble = makeCore();
+    int64_t bt = 0;
+    driveToBleConnecting(ble, bt, false, c.ssid, c.password);
+    const uint32_t before = ble.connectGeneration();
+    bt += kSec;
+    ble.handleEvent(WifiEvent::bleConnected("10.0.0.5", kToken), bt);
+    bt += 1000;
+    ble.onSaveResult(true, bt);
+    const uint32_t after = ble.connectGeneration();
+    CHECK_EQ(after, before + 1);
+    WifiEvent late = WifiEvent::gotIp("1.1.1.1");
+    late.generation = before;
+    r = ble.handleEvent(late, bt + 1);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(ble.info().ip, std::string("10.0.0.5"));
+}
+
+void testReconnect()
+{
+    // Offline with stored credentials: immediate fresh attempt.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
+    driveToOffline(core, t, c);
+    const uint32_t gen = core.connectGeneration();
+    WifiResult r = core.reconnect(t);
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::ReconnectRequested);
+    CHECK_EQ(r.attempt, 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    CHECK(actionOf(r, AT::ApplyStaConfig)->creds == c);
+    CHECK_EQ(core.connectGeneration(), gen + 1);
+    CHECK_INFO(core.info(), WifiPhase::Connecting, "HomeNet", "", "", "");
+
+    // No stored credentials: rejected.
+    WifiCore fresh = makeCore();
+    r = fresh.reconnect(0);
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::ReconnectRejected);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", kWifiErrorNoCredentials, "");
+
+    // Connected: disconnect first and wait for the ack (or 1.5 s fallback).
+    WifiCore connected = makeCore();
+    int64_t nt = 0;
+    driveToConnected(connected, nt, c);
+    r = connected.reconnect(nt);
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::ReconnectRequested);
+    CHECK_EQ(r.attempt, 0);
+    CHECK_ACTIONS(r, AT::DisconnectSta);
+    CHECK_INFO(connected.info(), WifiPhase::Connecting, "HomeNet", "", "", "");
+    // Ack arrives: fresh attempt 1.
+    r = connected.handleEvent(WifiEvent::disconnected(8), nt + kSec);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(r.attempt, 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    CHECK_EQ(connected.attemptNumber(), 1);
+    CHECK_EQ(connected.info().ssid, std::string("HomeNet"));
+
+    // Lost ack: bounded fallback starts attempt 1.
+    WifiCore lost = makeCore();
+    int64_t lt = 0;
+    driveToConnected(lost, lt, c);
+    lost.reconnect(lt);
+    r = lost.poll(lt + kWifiReconnectDisconnectTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    r = lost.poll(lt + kWifiReconnectDisconnectTimeoutUs);
+    CHECK_EQ(r.notice, WN::ReconnectDisconnectTimeout);
+    CHECK_EQ(r.attempt, 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+
+    // In-flight Connecting: disconnect first, ack starts the new attempt.
+    WifiCore inflight = makeCore();
+    int64_t it = 0;
+    inflight.boot(it, c);
+    it += kSec;
+    r = inflight.reconnect(it);
+    CHECK_ACTIONS(r, AT::DisconnectSta);
+    CHECK_EQ(r.notice, WN::ReconnectRequested);
+    CHECK_EQ(inflight.info().phase, WifiPhase::Connecting);
+    r = inflight.handleEvent(WifiEvent::disconnected(8), it + 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    CHECK_EQ(r.attempt, 1);
+
+    // BLE session active: rejected with CONNECT IN PROGRESS, state unchanged.
+    WifiCore ble = makeCore();
+    int64_t bt = 0;
+    ble.startBleSetup(bt, false, kPin);
+    r = ble.reconnect(bt + 1);
+    CHECK(!r.ok);
+    CHECK_EQ(r.notice, WN::ReconnectRejected);
+    CHECK_NO_ACTIONS(r);
+    CHECK_INFO(ble.info(), WifiPhase::BleSetup, "", "", kWifiErrorBusy, kPin);
+    CHECK(ble.bleActive());
+}
+
+void testPostConnectedDropReconnect()
+{
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
+    driveToConnected(core, t, c);
+    uint32_t gen = core.connectGeneration();
+
+    WifiEvent drop = WifiEvent::disconnected(201);
+    drop.generation = gen;
+    WifiResult r = core.handleEvent(drop, t + kSec);
+    CHECK_EQ(r.notice, WN::StaDropped);
+    CHECK_EQ(r.attempt, 1);
+    CHECK_ACTIONS(r, AT::ApplyStaConfig, AT::ConnectSta);
+    CHECK_EQ(core.attemptNumber(), 1);
+    CHECK_EQ(core.info().phase, WifiPhase::Connecting);
+    CHECK_EQ(core.info().ip, std::string(""));
+
+    // Fail attempt 1 -> retry 2; fail 2 -> retry 3; fail 3 -> Offline.
+    t += 2 * kSec;
+    r = core.handleEvent(WifiEvent::disconnected(201), t);
+    CHECK_EQ(r.notice, WN::RetryScheduled);
+    CHECK_EQ(r.attempt, 2);
+    t += kWifiRetryDelayUs;
+    r = core.poll(t);
+    CHECK_ACTIONS(r, AT::ConnectSta);
+    t += kSec;
+    r = core.handleEvent(WifiEvent::disconnected(201), t);
+    CHECK_EQ(r.notice, WN::RetryScheduled);
+    CHECK_EQ(r.attempt, 3);
+    t += kWifiRetryDelayUs;
+    r = core.poll(t);
+    CHECK_ACTIONS(r, AT::ConnectSta);
+    t += kSec;
+    r = core.handleEvent(WifiEvent::disconnected(201), t);
+    CHECK_EQ(r.notice, WN::AttemptsExhausted);
+    CHECK_EQ(r.attempt, 3);
+    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", kWifiErrorConnect, "");
+
+    // Recover after a drop: the next drop starts again at attempt 1.
+    WifiCore recover = makeCore();
+    int64_t rt = 0;
+    driveToConnected(recover, rt, c);
+    WifiEvent first = WifiEvent::disconnected(201);
+    first.generation = recover.connectGeneration();
+    recover.handleEvent(first, rt + kSec);
+    rt += 2 * kSec;
+    WifiEvent got = WifiEvent::gotIp("192.168.1.43");
+    got.generation = recover.connectGeneration();
+    r = recover.handleEvent(got, rt);
+    CHECK_EQ(r.notice, WN::StaConnected);
+    CHECK_EQ(recover.attemptNumber(), 0);
+    CHECK_INFO(recover.info(), WifiPhase::Connected, "HomeNet", "192.168.1.43", "", "");
+    WifiEvent second = WifiEvent::disconnected(201);
+    second.generation = recover.connectGeneration();
+    r = recover.handleEvent(second, rt + kSec);
+    CHECK_EQ(r.notice, WN::StaDropped);
+    CHECK_EQ(r.attempt, 1);
+}
+
+void testForget()
+{
+    // Connected: disconnect + clear config, all credentials dropped.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    const WifiCredentials c = creds("HomeNet", "secret123");
+    driveToConnected(core, t, c);
+    WifiResult r = core.forget();
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::CredentialsForgotten);
+    CHECK_ACTIONS(r, AT::DisconnectSta, AT::ClearStaConfig);
+    CHECK(!core.hasStoredCredentials());
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // Connecting in flight: disconnect + clear.
+    WifiCore connecting = makeCore();
+    int64_t ct = 0;
+    connecting.boot(ct, c);
+    r = connecting.forget();
+    CHECK_ACTIONS(r, AT::DisconnectSta, AT::ClearStaConfig);
+    CHECK_INFO(connecting.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // Offline: just clear the STA config.
+    WifiCore offline = makeCore();
+    int64_t ot = 0;
+    driveToOffline(offline, ot, c);
+    r = offline.forget();
+    CHECK_ACTIONS(r, AT::ClearStaConfig);
+    CHECK_EQ(r.notice, WN::CredentialsForgotten);
+    CHECK_INFO(offline.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // BLE session (BleSetup): stop BLE, disconnect STA, clear config.
+    WifiCore ble = makeCore();
+    int64_t bt = 0;
+    driveToOffline(ble, bt, c);
+    ble.startBleSetup(bt, false, kPin);
+    r = ble.forget();
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta, AT::ClearStaConfig);
+    CHECK(!ble.bleActive());
+    CHECK_INFO(ble.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // BLE Connected token grace: same order, session + link torn down.
+    WifiCore grace = makeCore();
+    int64_t gt = 0;
+    driveToBleConnected(grace, gt, false, creds("NewNet", "newpass1"), "10.0.0.5", kToken);
+    r = grace.forget();
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta, AT::ClearStaConfig);
+    CHECK(!grace.bleActive());
+    CHECK_INFO(grace.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // Shutdown: rejected.
+    WifiCore down = makeCore();
+    down.shutdown();
+    r = down.forget();
+    CHECK(!r.ok);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+}
+
+void testShutdown()
+{
+    // Connected: stop driver, state returns to Offline (stored kept).
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    driveToConnected(core, t, creds("HomeNet", "secret123"));
+    WifiResult r = core.shutdown();
+    CHECK(r.ok);
+    CHECK_EQ(r.notice, WN::Shutdown);
+    CHECK_ACTIONS(r, AT::StopWifiDriver);
+    CHECK_INFO(core.info(), WifiPhase::Offline, "HomeNet", "", "", "");
+    CHECK(core.hasStoredCredentials());
+    // Idempotent.
+    r = core.shutdown();
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(core.info().phase, WifiPhase::Offline);
+
+    // BLE session with stored credentials: StopBleServices before StopWifiDriver.
+    WifiCore ble = makeCore();
+    int64_t bt = 0;
+    driveToOffline(ble, bt, creds("HomeNet", "secret123"));
+    ble.startBleSetup(bt, false, kPin);
+    r = ble.shutdown();
+    CHECK_EQ(r.notice, WN::Shutdown);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::StopWifiDriver);
+    CHECK(!ble.bleActive());
+    CHECK_INFO(ble.info(), WifiPhase::Offline, "HomeNet", "", "", "");
+
+    // BLE session without stored credentials: same order -> NotConfigured.
+    WifiCore fresh = makeCore();
+    fresh.startBleSetup(0, false, kPin);
+    r = fresh.shutdown();
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::StopWifiDriver);
+    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // All commands are inert after shutdown.
+    r = fresh.startBleSetup(1, false, kPin);
+    CHECK(!r.ok);
+    CHECK_NO_ACTIONS(r);
+    r = fresh.cancelSetup();
+    CHECK_NO_ACTIONS(r);
+    r = fresh.reconnect(1);
+    CHECK(!r.ok);
+    CHECK_NO_ACTIONS(r);
+    r = fresh.forget();
+    CHECK(!r.ok);
+    CHECK_NO_ACTIONS(r);
+    r = fresh.handleEvent(WifiEvent::gotIp("1.2.3.4"), 1);
+    CHECK_NO_ACTIONS(r);
+    r = fresh.poll(1);
+    CHECK_NO_ACTIONS(r);
+    r = fresh.onSaveResult(true, 1);
+    CHECK_NO_ACTIONS(r);
+    r = fresh.onBleStartFailed();
+    CHECK(!r.ok);
+    CHECK_NO_ACTIONS(r);
+}
+
+void testInfoFieldsAcrossPhases()
+{
+    WifiCore core = makeCore();
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+
+    // BleSetup: empty SSID/IP, error cleared by start.
+    core.noteError("OLD ERROR");
+    core.startBleSetup(0, false, kPin);
+    CHECK_INFO(core.info(), WifiPhase::BleSetup, "", "", "", kPin);
+
+    // BleConnecting exposes the attempted SSID.
+    core.handleEvent(WifiEvent::bleCredReceived("HomeNet", "secret123"), kSec);
+    CHECK_INFO(core.info(), WifiPhase::BleConnecting, "HomeNet", "", "", kPin);
+
+    // BleFailed: empty SSID, connect error, PIN still shown.
+    core.handleEvent(WifiEvent::bleCredFailed(), 2 * kSec);
+    CHECK_INFO(core.info(), WifiPhase::BleFailed, "", "", kWifiErrorConnect, kPin);
+
+    // Retry with valid creds then save -> Connected with IP + PIN in grace.
+    core.handleEvent(WifiEvent::bleCredReceived("HomeNet", "secret123"), 3 * kSec);
+    core.handleEvent(WifiEvent::bleConnected("192.168.1.42", kToken), 4 * kSec);
+    core.onSaveResult(true, 4 * kSec + 1000);
+    CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", kPin);
+
+    // Token timeout clears the PIN but keeps the link.
+    WifiResult r = core.poll(4 * kSec + 1000 + kBleTokenTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleTokenTimeout);
+    CHECK_INFO(core.info(), WifiPhase::Connected, "HomeNet", "192.168.1.42", "", "");
+
+    // BLE name is set once and survives every transition.
+    CHECK_EQ(core.info().ble_name, std::string(kBleName));
+
+    // Offline exposes the stored SSID; IP is never shown outside Connected.
+    WifiCore offline = makeCore();
+    int64_t t = 0;
+    driveToOffline(offline, t, creds("StoredNet", "secret123"));
+    CHECK_INFO(offline.info(), WifiPhase::Offline, "StoredNet", "", kWifiErrorConnect, "");
+    offline.reconnect(t);
+    CHECK_INFO(offline.info(), WifiPhase::Connecting, "StoredNet", "", "", "");
+    offline.cancelSetup();
+    CHECK_INFO(offline.info(), WifiPhase::Connecting, "StoredNet", "", "", "");
 }
 
 }  // namespace
@@ -1793,28 +1409,25 @@ int main()
 {
     testBootStoredAttemptsToOffline();
     testBootConnectTimeoutsToOffline();
-    testBootWithoutCredentials();
-    testPortalStartCancelFromNotConfigured();
-    testPortalStartCancelWithStoredAndConnected();
-    testSetupInactivityTimeout();
-    testSetupHardCapTimeout();
-    testPortalConnectFailureKeepsPortal();
-    testPortalConnectFailureRestoresStored();
-    testPortalConnectSuccessSavesAndTearsDown();
-    testPortalConnectReplacesStoredCredentials();
-    testSaveFailureKeepsPortalAndDoesNotCommit();
-    testSaveFailureCancelRestoresOldStored();
-    testPortalSaveFailureWithoutStored();
-    testCancelVsGotIpRace();
-    testStaleEventsInEveryPhase();
-    testSetupStartFailureRollback();
-    testReconnectFromOfflineAndConnected();
-    testForgetClearsStateAndConfig();
-    testShutdown();
-    testPostConnectedDropReconnectThreeAttempts();
-    testPostConnectedDropRecoversAndResetsAttempts();
+    testBootWithoutCredentialsAndInitFailed();
     testApplyConfigFailureReappliesOnRetry();
-    testStaleDriverEventsRejectedByGeneration();
+    testBleStartRejectionsAndIdempotency();
+    testBleStartFailureRollback();
+    testBleCancelSetup();
+    testBleCredReceived();
+    testBleCredFailed();
+    testBleConnectedSaveAndTokenGrace();
+    testBleSaveFailure();
+    testBleSecureSessionAndActivity();
+    testBleTimeoutsUsbAndBattery();
+    testBleDriverEventsIgnored();
+    testBleEventsIgnoredWhenInactive();
+    testStaleEventsAndGeneration();
+    testReconnect();
+    testPostConnectedDropReconnect();
+    testForget();
+    testShutdown();
+    testInfoFieldsAcrossPhases();
 
     if (g_failures == 0) {
         std::printf("PASS test_wifi_core (%d checks)\n", g_checks);

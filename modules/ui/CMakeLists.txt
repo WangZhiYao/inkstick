@@ -10,6 +10,4 @@ idf_component_register(
         clock
         assets
         sticky_hal
-    PRIV_REQUIRES
-        espressif__qrcode
 )

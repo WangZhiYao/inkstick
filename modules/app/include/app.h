@@ -62,8 +62,6 @@ private:
     bool dashboard_sntp_rendered_ = false;
     int dashboard_offset_rendered_ = 0;
     int dashboard_refresh_rendered_ = 0;
-    int64_t time_setup_saved_at_us_ = 0;
-    std::string time_setup_error_;
 
     AppView makeView() const;
     bool renderCurrent();
@@ -71,10 +69,9 @@ private:
     void navigate(int delta);
     void enterSelected();
     void enterSettingsRow(int row);
-    SetupPortalRequest makeSetupPortalRequest(bool default_time_tab);
-    void openTimeSetup();
-    void stopTimeSetup();
-    void handleTimeSetupState(int64_t now);
+    // Samples the charger/USB state once (light sensor read) for a new BLE
+    // pairing session: on USB the session has no timeout, on battery it does.
+    bool externalPowerPresent();
     void toggleSound();
     void executePowerMenuChoice();
     void executePowerOffChoice();

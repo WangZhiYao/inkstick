@@ -1,7 +1,5 @@
-// Host tests for the pure captive-portal wire helpers:
+// Host tests for the pure form helpers kept from the old portal:
 //   portal_form: application/x-www-form-urlencoded parser + validators
-//   portal_json: /status JSON escaping/building
-#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <sstream>
@@ -9,8 +7,6 @@
 #include <vector>
 
 #include "portal_form.h"
-#include "portal_json.h"
-#include "wifi_types.h"
 
 namespace {
 
@@ -78,59 +74,6 @@ std::string hexRepeat(const char *hex, size_t times)
     std::string out;
     for (size_t i = 0; i < times; ++i) out += hex;
     return out;
-}
-
-bool isHex(char c)
-{
-    return std::isxdigit(static_cast<unsigned char>(c)) != 0;
-}
-
-// Validates the content of a JSON string literal (without the outer quotes):
-// no raw control/DEL/quote/backslash, only legal escapes, valid UTF-8 for
-// non-ASCII bytes. Mirrors what JSON.parse would accept.
-bool validJsonStringContent(const std::string &s)
-{
-    for (size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x20 || c == 0x7F || c == '"') return false;
-        if (c == '\\') {
-            if (i + 1 >= s.size()) return false;
-            const char esc = s[i + 1];
-            if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' ||
-                esc == 'n' || esc == 'r' || esc == 't') {
-                ++i;
-                continue;
-            }
-            if (esc == 'u') {
-                if (i + 5 >= s.size()) return false;
-                for (int k = 0; k < 4; ++k) {
-                    if (!isHex(s[i + 2 + static_cast<size_t>(k)])) return false;
-                }
-                i += 5;
-                continue;
-            }
-            return false;
-        }
-        if (c < 0x80) continue;
-        // Multi-byte UTF-8: decode the length and verify continuations.
-        size_t len = 0;
-        if (c >= 0xC2 && c <= 0xDF) {
-            len = 2;
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            len = 3;
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            len = 4;
-        } else {
-            return false;
-        }
-        if (i + len > s.size()) return false;
-        for (size_t k = 1; k < len; ++k) {
-            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
-            if (cc < 0x80 || cc > 0xBF) return false;
-        }
-        i += len - 1;
-    }
-    return true;
 }
 
 // ---------------------------------------------------------------- form parsing
@@ -303,107 +246,6 @@ void testValidators()
     CHECK(!portal_form::validPassword(std::string("1234\0" "5678", 9)));
 }
 
-// ---------------------------------------------------------------------- JSON
-
-void testJsonEscape()
-{
-    CHECK_EQ(portal_json::escape(""), std::string(""));
-    CHECK_EQ(portal_json::escape("plain 123"), std::string("plain 123"));
-    CHECK_EQ(portal_json::escape("a\"b\\c"), std::string("a\\\"b\\\\c"));
-    CHECK_EQ(portal_json::escape("\b\f\n\r\t"), std::string("\\b\\f\\n\\r\\t"));
-    CHECK_EQ(portal_json::escape(std::string("\x01\x1f", 2)), std::string("\\u0001\\u001f"));
-    CHECK_EQ(portal_json::escape(std::string("\x7f", 1)), std::string("\\u007f"));
-    CHECK_EQ(portal_json::escape(std::string("\0", 1)), std::string("\\u0000"));
-
-    // Valid UTF-8 passes through unchanged (so non-ASCII SSIDs round-trip).
-    CHECK_EQ(portal_json::escape("caf\xc3\xa9"), std::string("caf\xc3\xa9"));
-    CHECK_EQ(portal_json::escape("\xe4\xb8\xad\xe6\x96\x87"), std::string("\xe4\xb8\xad\xe6\x96\x87"));
-    CHECK_EQ(portal_json::escape("\xf0\x9f\x98\x80"), std::string("\xf0\x9f\x98\x80"));
-
-    // Invalid UTF-8 bytes are escaped individually as \u00XX.
-    CHECK_EQ(portal_json::escape("\xff"), std::string("\\u00ff"));
-    CHECK_EQ(portal_json::escape("\x80"), std::string("\\u0080"));
-    CHECK_EQ(portal_json::escape("\xc0\xaf"), std::string("\\u00c0\\u00af"));  // overlong
-    CHECK_EQ(portal_json::escape("\xed\xa0\x80"), std::string("\\u00ed\\u00a0\\u0080"));  // surrogate
-    CHECK_EQ(portal_json::escape("\xf4\x90\x80\x80"),
-             std::string("\\u00f4\\u0090\\u0080\\u0080"));  // > U+10FFFF
-    CHECK_EQ(portal_json::escape("\xe4\xb8"), std::string("\\u00e4\\u00b8"));  // truncated
-
-    // Every possible byte produces valid JSON string content, with no raw
-    // control/DEL bytes or raw quotes.
-    std::string all_bytes;
-    for (int b = 0; b < 256; ++b) {
-        const std::string one(1, static_cast<char>(b));
-        const std::string escaped = portal_json::escape(one);
-        CHECK(validJsonStringContent(escaped));
-        all_bytes.push_back(static_cast<char>(b));
-    }
-    const std::string all_escaped = portal_json::escape(all_bytes);
-    CHECK(validJsonStringContent(all_escaped));
-    for (const unsigned char c : all_escaped) {
-        CHECK(c >= 0x20 && c != 0x7F);
-    }
-}
-
-void testStatusJson()
-{
-    WifiInfo info;
-    CHECK_EQ(portal_json::status(info),
-             std::string("{\"phase\":\"not_configured\",\"ap_active\":false,\"ap_ssid\":\"\","
-                         "\"ssid\":\"\",\"ip\":\"\",\"error\":\"\"}"));
-
-    info.phase = WifiPhase::Connected;
-    info.ap_active = false;
-    info.ssid = "HomeNet";
-    info.ip = "192.168.1.42";
-    CHECK_EQ(portal_json::status(info),
-             std::string("{\"phase\":\"connected\",\"ap_active\":false,\"ap_ssid\":\"\","
-                         "\"ssid\":\"HomeNet\",\"ip\":\"192.168.1.42\",\"error\":\"\"}"));
-
-    // Failed keeps ap_ssid + attempted ssid + error (the portal shows error).
-    WifiInfo failed;
-    failed.phase = WifiPhase::Failed;
-    failed.ap_active = true;
-    failed.ap_ssid = "INKSTICK-99151C";
-    failed.ssid = "Bad\"Net\\1";
-    failed.error = kWifiErrorConnect;
-    CHECK_EQ(portal_json::status(failed),
-             std::string("{\"phase\":\"failed\",\"ap_active\":true,"
-                         "\"ap_ssid\":\"INKSTICK-99151C\",\"ssid\":\"Bad\\\"Net\\\\1\","
-                         "\"ip\":\"\",\"error\":\"COULD NOT CONNECT\"}"));
-
-    // Control bytes and invalid UTF-8 in SSID/error still produce valid JSON.
-    WifiInfo weird;
-    weird.phase = WifiPhase::Failed;
-    weird.ap_active = true;
-    weird.ap_ssid = "INKSTICK-ABCDEF";
-    weird.ssid = std::string("A\nB\x01\"\\\xff\xc3\xa9", 9);
-    weird.error = std::string("E\t\x7f", 3);
-    const std::string json = portal_json::status(weird);
-    CHECK(json.find("\"ssid\":\"A\\nB\\u0001\\\"\\\\\\u00ff\xc3\xa9\"") != std::string::npos);
-    CHECK(json.find("\"error\":\"E\\t\\u007f\"") != std::string::npos);
-
-    // Extract every string literal from the JSON output and validate it.
-    for (size_t i = 0; i < json.size(); ++i) {
-        CHECK(static_cast<unsigned char>(json[i]) >= 0x20);
-        if (json[i] != '"') continue;
-        // Find the matching closing quote honoring escapes.
-        const size_t start = i + 1;
-        size_t j = start;
-        while (j < json.size()) {
-            if (json[j] == '\\') {
-                j += 2;
-                continue;
-            }
-            if (json[j] == '"') break;
-            ++j;
-        }
-        CHECK(j < json.size());
-        CHECK(validJsonStringContent(json.substr(start, j - start)));
-        i = j;
-    }
-}
-
 }  // namespace
 
 int main()
@@ -415,8 +257,6 @@ int main()
     testMalformedRejected();
     testBoundaryValuesParse();
     testValidators();
-    testJsonEscape();
-    testStatusJson();
 
     if (g_failures == 0) {
         std::printf("PASS test_portal_form (%d checks)\n", g_checks);

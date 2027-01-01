@@ -228,20 +228,90 @@ public:
 class FakeWifi : public WifiService {
 public:
     WifiInfo state;
-    SetupPortalInfo setup_info;
-    SetupPortalRequest setup_request;
+    // Stored credential presence: BLE pairing never exposes a stored SSID, so
+    // cancelSetup()/shutdown() need to know what the resting state is.
+    std::string stored_ssid = "HOME";
+    std::string ble_name = "INKSTICK-TEST";
+    std::string pin = "123456";
     std::deque<WifiInfo> poll_sequence;
     int poll_calls = 0;
     int init_calls = 0;
-    int start_setup_calls = 0;
+    int start_ble_setup_calls = 0;
     int cancel_setup_calls = 0;
     int reconnect_calls = 0;
     int forget_calls = 0;
     int shutdown_calls = 0;
-    bool start_setup_result = true;
+    BleSetupRequest last_ble_request;
+    bool start_ble_setup_result = true;
     bool reconnect_result = true;
     bool forget_result = true;
     std::vector<std::string> *calls = nullptr;
+
+    FakeWifi()
+    {
+        // Default device: stored credentials, currently offline. App::boot()
+        // therefore stays on DASHBOARD; BLE-specific tests set the phase.
+        setOffline();
+    }
+
+    void setNotConfigured()
+    {
+        stored_ssid.clear();
+        state = WifiInfo{};
+        state.phase = WifiPhase::NotConfigured;
+        state.ble_name = ble_name;
+    }
+
+    void setOffline(const std::string &ssid = "HOME")
+    {
+        stored_ssid = ssid;
+        state = WifiInfo{};
+        state.phase = WifiPhase::Offline;
+        state.ssid = ssid;
+        state.ble_name = ble_name;
+    }
+
+    void setConnecting(const std::string &ssid = "HOME")
+    {
+        stored_ssid = ssid;
+        state = WifiInfo{};
+        state.phase = WifiPhase::Connecting;
+        state.ssid = ssid;
+        state.ble_name = ble_name;
+    }
+
+    void setConnected(const std::string &ssid = "HOME",
+                      const std::string &ip = "192.168.1.42",
+                      const std::string &pin_value = "")
+    {
+        stored_ssid = ssid;
+        state = WifiInfo{};
+        state.phase = WifiPhase::Connected;
+        state.ssid = ssid;
+        state.ip = ip;
+        state.pin = pin_value;
+        state.ble_name = ble_name;
+    }
+
+    // BleSetup / BleFailed expose an empty SSID; BleConnecting exposes the
+    // attempted one.
+    void setBle(WifiPhase phase, const std::string &ssid = "")
+    {
+        state = WifiInfo{};
+        state.phase = phase;
+        state.ssid = phase == WifiPhase::BleConnecting ? ssid : std::string();
+        state.pin = pin;
+        state.ble_name = ble_name;
+    }
+
+    WifiInfo infoWith(WifiPhase phase, const std::string &ssid = "") const
+    {
+        WifiInfo out;
+        out.phase = phase;
+        out.ssid = ssid;
+        out.ble_name = ble_name;
+        return out;
+    }
 
     bool init() override
     {
@@ -260,31 +330,22 @@ public:
 
     WifiInfo info() const override { return state; }
 
-    bool startSetup(const SetupPortalRequest &request) override
+    bool startBleSetup(const BleSetupRequest &request) override
     {
-        ++start_setup_calls;
-        setup_request = request;
-        if (calls) calls->push_back("wifi_startSetup");
-        if (!start_setup_result) {
-            state.error = "SETUP FAILED";
+        ++start_ble_setup_calls;
+        last_ble_request = request;
+        if (calls) calls->push_back("wifi_startBleSetup");
+        if (!start_ble_setup_result) {
+            state.error = kWifiErrorSetup;
             return false;
         }
-        setup_info = SetupPortalInfo{};
-        setup_info.active = true;
-        state.phase = WifiPhase::Setup;
-        state.ap_active = true;
-        state.ap_ssid = "INKSTICK-TEST";
-        state.ssid = "INKSTICK-TEST";
+        state.phase = WifiPhase::BleSetup;
+        state.pin = pin;
+        state.ble_name = ble_name;
+        state.ssid.clear();
         state.ip.clear();
         state.error.clear();
         return true;
-    }
-
-    SetupPortalInfo setupPortalInfo() const override { return setup_info; }
-
-    bool applySetupTimeConfig(const TimeConfig &config, std::string &error)
-    {
-        return setup_request.time_apply ? setup_request.time_apply(config, error) : false;
     }
 
     void cancelSetup() override
@@ -292,14 +353,13 @@ public:
         ++cancel_setup_calls;
         if (calls) calls->push_back("wifi_cancelSetup");
         if (state.phase == WifiPhase::Connected) {
-            return;  // WifiCore keeps a connected session untouched.
+            return;  // BLE cancel is a no-op once connected.
         }
-        state.phase = state.ssid.empty() ? WifiPhase::NotConfigured : WifiPhase::Offline;
-        state.ap_active = false;
-        state.ap_ssid.clear();
+        state.phase = stored_ssid.empty() ? WifiPhase::NotConfigured : WifiPhase::Offline;
+        state.ssid = stored_ssid;
         state.ip.clear();
+        state.pin.clear();
         state.error.clear();
-        setup_info = SetupPortalInfo{};
     }
 
     bool reconnect() override
@@ -307,13 +367,13 @@ public:
         ++reconnect_calls;
         if (calls) calls->push_back("wifi_reconnect");
         if (!reconnect_result) {
-            state.error = "NO CREDENTIALS";
+            state.error = kWifiErrorNoCredentials;
             return false;
         }
         state.phase = WifiPhase::Connecting;
-        state.ap_active = false;
-        state.ap_ssid.clear();
+        state.ssid = stored_ssid;
         state.ip.clear();
+        state.pin.clear();
         state.error.clear();
         return true;
     }
@@ -323,10 +383,13 @@ public:
         ++forget_calls;
         if (calls) calls->push_back("wifi_forget");
         if (!forget_result) {
-            state.error = "NVS ERASE FAILED";
+            state.error = kWifiErrorForgetFailed;
             return false;
         }
+        stored_ssid.clear();
         state = WifiInfo{};
+        state.phase = WifiPhase::NotConfigured;
+        state.ble_name = ble_name;
         return true;
     }
 
@@ -334,10 +397,11 @@ public:
     {
         ++shutdown_calls;
         if (calls) calls->push_back("wifi_shutdown");
-        state.phase = WifiPhase::Offline;
-        state.ap_active = false;
-        state.ap_ssid.clear();
-        setup_info = SetupPortalInfo{};
+        state.phase = stored_ssid.empty() ? WifiPhase::NotConfigured : WifiPhase::Offline;
+        state.ssid = stored_ssid;
+        state.ip.clear();
+        state.pin.clear();
+        state.error.clear();
     }
 };
 
@@ -440,6 +504,7 @@ constexpr int kConfirmCancelX = 400, kConfirmCancelY = 387;
 constexpr int kWifiButtonX = 248;
 constexpr int kWifiButton0Y = 258;
 constexpr int kWifiButton1Y = 322;
+constexpr int kWifiButton2Y = 386;
 
 void setClock(Harness &h, bool valid, int hour, int minute = 0, bool sntp = false)
 {
@@ -537,6 +602,12 @@ void testBootAndMenu()
     CHECK_EQ(h.platform.presents[0].input_busy, true);
     CHECK_EQ(h.platform.input_busy, false);
     CHECK_EQ(h.clock.last_connected, false);
+    // Boot samples only charger/USB for a possible BLE session; stored
+    // credentials (Offline here) never auto-enter BLE.
+    CHECK_EQ(h.wifi.start_ble_setup_calls, 0);
+    CHECK_EQ(h.platform.sensor_full_calls.size(), 2U);
+    CHECK_EQ(h.platform.sensor_full_calls[0], false);  // BLE power sampling
+    CHECK_EQ(h.platform.sensor_full_calls[1], true);   // DASHBOARD sensors
 
     // No changes, no events: standby only, no repaint.
     h.step();
@@ -1053,112 +1124,401 @@ void testEnterDeepSleepSyncsOrientation()
     CHECK_EQ(h.platform.presents.back().view.layout, Layout::PortraitCCW);
 }
 
-void testWifiActionsAndSnapshotRefresh()
+int lastCallIndex(const std::vector<std::string> &calls, const std::string &needle)
 {
-    Harness h;
-    setClock(h, true, 12, 0);
-    h.boot();
-    openWifi(h);
-
-    CHECK_EQ(h.lastView().screen, Screen::Wifi);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
-    const size_t before_setup = h.platform.presents.size();
-
-    // SET UP WIFI (slot 0): one render on action; next poll with no change must
-    // not trigger a second render.
-    h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
-    h.step();
-    CHECK_EQ(h.wifi.start_setup_calls, 1);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Setup);
-    CHECK_EQ(h.lastView().wifi.ap_ssid, std::string("INKSTICK-TEST"));
-    CHECK_EQ(h.platform.presents.size(), before_setup + 1);
-    h.step();
-    CHECK_EQ(h.platform.presents.size(), before_setup + 1);
-    h.step();
-    CHECK_EQ(h.platform.presents.size(), before_setup + 1);
-
-    // AI short during portal cancels setup and repaints once.
-    const size_t before_cancel = h.platform.presents.size();
-    h.platform.push(InputEvent::RefreshPage);
-    h.step();
-    CHECK_EQ(h.wifi.cancel_setup_calls, 1);
-    CHECK_EQ(h.lastView().screen, Screen::Wifi);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Offline);
-    CHECK_EQ(h.platform.presents.size(), before_cancel + 1);
-
-    // Poll-driven transition Connected -> one repaint, no duplicate.
-    WifiInfo connected;
-    connected.phase = WifiPhase::Connected;
-    connected.ssid = "HOME";
-    connected.ip = "192.168.1.42";
-    h.wifi.poll_sequence.push_back(connected);
-    const size_t before_connected = h.platform.presents.size();
-    h.step();
-    CHECK_EQ(h.platform.presents.size(), before_connected + 1);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
-    CHECK_EQ(h.lastView().wifi.ip, std::string("192.168.1.42"));
-    h.step();
-    CHECK_EQ(h.platform.presents.size(), before_connected + 1);
-
-    // RECONNECT and FORGET buttons.
-    const size_t before_reconnect = h.platform.presents.size();
-    h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
-    h.step();
-    CHECK_EQ(h.wifi.reconnect_calls, 1);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connecting);
-    CHECK_EQ(h.platform.presents.size(), before_reconnect + 1);
-    h.wifi.state = connected;
-    h.step();
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
-
-    const size_t before_forget = h.platform.presents.size();
-    h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton1Y);
-    h.step();
-    CHECK_EQ(h.wifi.forget_calls, 1);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
-    CHECK_EQ(h.platform.presents.size(), before_forget + 1);
-
-    // FORGET failure keeps state and repaints current snapshot.
-    h.wifi.state = connected;
-    h.wifi.poll_sequence.push_back(connected);
-    h.step();
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
-    h.wifi.forget_result = false;
-    h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton1Y);
-    h.step();
-    CHECK_EQ(h.wifi.forget_calls, 2);
-    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
+    for (size_t i = calls.size(); i > 0; --i) {
+        if (calls[i - 1] == needle) return static_cast<int>(i - 1);
+    }
+    return -1;
 }
 
-void testWifiCancelRaceAndBack()
+void testBootBleAutoEntry()
 {
-    Harness h;
-    setClock(h, true, 12, 0);
-    h.boot();
-    openWifi(h);
+    // Fresh device (NotConfigured) on USB: boot starts the BLE session
+    // immediately and opens the WIFI pairing page with the PIN.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setNotConfigured();
+        h.platform.sensors.charger_ok = true;
+        h.platform.sensors.external_power = true;
+        h.boot();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, true);
+        CHECK_EQ(h.platform.presents.size(), 1U);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleSetup);
+        CHECK_EQ(h.lastView().wifi.pin, std::string("123456"));
+        CHECK_EQ(h.lastView().wifi.ble_name, std::string("INKSTICK-TEST"));
+        CHECK_EQ(h.platform.presents[0].input_busy, true);
+        CHECK_EQ(h.platform.input_busy, false);
+        CHECK_EQ(h.clock.last_connected, false);
+        CHECK_EQ(h.wifi.poll_calls, 1);
+        CHECK_EQ(h.clock.service_calls, 1);
+    }
+    // Fresh device on battery: the session is started with the timeout flag.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setNotConfigured();
+        h.platform.sensors.charger_ok = true;
+        h.platform.sensors.external_power = false;
+        h.boot();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, false);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+    }
+    // Charger unavailable also counts as battery power.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setNotConfigured();
+        h.platform.sensors.charger_ok = false;
+        h.platform.sensors.external_power = true;
+        h.boot();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, false);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+    }
+    // A failed BLE start still enters the WIFI page, which shows the error and
+    // the resting NOT CONFIGURED state.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setNotConfigured();
+        h.wifi.start_ble_setup_result = false;
+        h.platform.sensors.charger_ok = true;
+        h.platform.sensors.external_power = true;
+        h.boot();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, true);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
+        CHECK_EQ(h.lastView().wifi.error, std::string(kWifiErrorSetup));
+    }
+    // Stored credentials (Connecting) never auto-start BLE; boot stays on the
+    // DASHBOARD and SNTP service sees "not connected".
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setConnecting();
+        h.boot();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 0);
+        CHECK_EQ(h.lastView().screen, Screen::Dashboard);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connecting);
+        CHECK_EQ(h.clock.last_connected, false);
+    }
+    // Offline (stored credentials) does not auto-enter BLE either.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 0);
+        CHECK_EQ(h.lastView().screen, Screen::Dashboard);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Offline);
+    }
+}
 
-    // Not in portal: AI short goes back to SETTINGS (without cancelling).
-    h.platform.push(InputEvent::RefreshPage);
-    h.step();
-    CHECK_EQ(h.wifi.cancel_setup_calls, 0);
-    CHECK_EQ(h.lastView().screen, Screen::Settings);
+void testWifiButtonsAndSetupStart()
+{
+    // NotConfigured: only SET UP WIFI; the power source is sampled at tap time
+    // (USB here).
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        h.wifi.setNotConfigured();
+        openWifi(h);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
+        h.platform.sensors.charger_ok = true;
+        h.platform.sensors.external_power = true;
+        const size_t before = h.platform.presents.size();
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
+        h.step();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, true);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleSetup);
+        CHECK_EQ(h.lastView().wifi.pin, std::string("123456"));
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+        // A poll with the unchanged snapshot does not repaint again.
+        h.step();
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+    }
+    // SET UP WIFI start failure keeps NotConfigured + error and repaints once.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        h.wifi.setNotConfigured();
+        openWifi(h);
+        h.wifi.start_ble_setup_result = false;
+        h.platform.sensors.charger_ok = true;
+        h.platform.sensors.external_power = false;
+        const size_t before = h.platform.presents.size();
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
+        h.step();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, false);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
+        CHECK_EQ(h.lastView().wifi.error, std::string(kWifiErrorSetup));
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+    }
+    // Offline: SET UP WIFI (slot 1) samples the battery/USB state too.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline("HOME");
+        h.boot();
+        openWifi(h);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Offline);
+        h.platform.sensors.charger_ok = true;
+        h.platform.sensors.external_power = false;
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton1Y);
+        h.step();
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 1);
+        CHECK_EQ(h.wifi.last_ble_request.external_power, false);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleSetup);
+    }
+    // Offline RECONNECT (slot 0) -> Connecting, one paint.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline("HOME");
+        h.boot();
+        openWifi(h);
+        const size_t before = h.platform.presents.size();
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
+        h.step();
+        CHECK_EQ(h.wifi.reconnect_calls, 1);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connecting);
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+    }
+    // Offline RECONNECT rejection keeps the phase and shows the error.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline("HOME");
+        h.boot();
+        openWifi(h);
+        h.wifi.reconnect_result = false;
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
+        h.step();
+        CHECK_EQ(h.wifi.reconnect_calls, 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Offline);
+        CHECK_EQ(h.lastView().wifi.error, std::string(kWifiErrorNoCredentials));
+    }
+    // Offline FORGET WIFI (slot 2) -> NotConfigured.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline("HOME");
+        h.boot();
+        openWifi(h);
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton2Y);
+        h.step();
+        CHECK_EQ(h.wifi.forget_calls, 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
+    }
+    // Connected: RECONNECT / FORGET WIFI; FORGET failure keeps state + error.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setConnected();
+        h.boot();
+        openWifi(h);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
+        h.step();
+        CHECK_EQ(h.wifi.reconnect_calls, 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connecting);
+    }
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setConnected();
+        h.boot();
+        openWifi(h);
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton1Y);
+        h.step();
+        CHECK_EQ(h.wifi.forget_calls, 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
+    }
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setConnected();
+        h.boot();
+        openWifi(h);
+        h.wifi.forget_result = false;
+        h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton1Y);
+        h.step();
+        CHECK_EQ(h.wifi.forget_calls, 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
+        CHECK_EQ(h.lastView().wifi.error, std::string(kWifiErrorForgetFailed));
+        CHECK_EQ(h.lastView().wifi.ip, std::string("192.168.1.42"));
+    }
+    // Ble* pages have no tappable buttons: taps on every slot do nothing.
+    for (WifiPhase phase : {WifiPhase::BleSetup, WifiPhase::BleConnecting,
+                            WifiPhase::BleFailed}) {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        h.wifi.setBle(phase, phase == WifiPhase::BleConnecting ? "HOME" : "");
+        openWifi(h);
+        CHECK_EQ(h.lastView().wifi.phase, phase);
+        const size_t before = h.platform.presents.size();
+        for (int slot = 0; slot < 3; ++slot) {
+            h.platform.pushTapLogical(Layout::Landscape, kWifiButtonX,
+                                      kWifiButton0Y + slot * 64);
+            h.step();
+        }
+        CHECK_EQ(h.platform.presents.size(), before);
+        CHECK_EQ(h.wifi.start_ble_setup_calls, 0);
+        CHECK_EQ(h.wifi.reconnect_calls, 0);
+        CHECK_EQ(h.wifi.forget_calls, 0);
+        CHECK_EQ(h.wifi.cancel_setup_calls, 0);
+    }
+}
 
-    // Portal active: AI cancels. Even if the snapshot raced to Connected and
-    // ap_active became false before App checks, cancel is not called.
-    Harness r;
-    setClock(r, true, 12, 0);
-    r.boot();
-    openWifi(r);
-    r.wifi.state.phase = WifiPhase::Failed;
-    r.wifi.state.ap_active = true;
-    r.wifi.state.ssid = "INKSTICK-TEST";
-    r.wifi.poll_sequence.push_back(r.wifi.state);
-    r.step();  // render Failed portal
-    CHECK_EQ(r.lastView().wifi.phase, WifiPhase::Failed);
-    r.platform.push(InputEvent::RefreshPage);
-    r.step();
-    CHECK_EQ(r.wifi.cancel_setup_calls, 1);
-    CHECK_EQ(r.lastView().screen, Screen::Wifi);
+void testWifiBleCancelAndBack()
+{
+    // In every Ble* phase AI short is CANCEL: cancelSetup() is called and the
+    // screen stays on WIFI, which repaints as the resting list page.
+    for (WifiPhase phase : {WifiPhase::BleSetup, WifiPhase::BleConnecting,
+                            WifiPhase::BleFailed}) {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        h.wifi.setNotConfigured();
+        h.wifi.setBle(phase, phase == WifiPhase::BleConnecting ? "HOME" : "");
+        openWifi(h);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, phase);
+        const size_t before = h.platform.presents.size();
+        h.platform.push(InputEvent::RefreshPage);
+        h.step();
+        CHECK_EQ(h.wifi.cancel_setup_calls, 1);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::NotConfigured);
+        CHECK_EQ(h.lastView().wifi.pin, std::string());
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+    }
+    // With stored credentials the cancel rests in Offline with the stored SSID.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline("HOME");
+        h.boot();
+        h.wifi.setBle(WifiPhase::BleFailed);
+        openWifi(h);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleFailed);
+        h.platform.push(InputEvent::RefreshPage);
+        h.step();
+        CHECK_EQ(h.wifi.cancel_setup_calls, 1);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Offline);
+        CHECK_EQ(h.lastView().wifi.ssid, std::string("HOME"));
+        CHECK_EQ(h.lastView().wifi.pin, std::string());
+    }
+    // Every other phase: AI short goes BACK to SETTINGS, never cancelSetup.
+    for (WifiPhase phase : {WifiPhase::NotConfigured, WifiPhase::Connecting,
+                            WifiPhase::Connected, WifiPhase::Offline}) {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        switch (phase) {
+        case WifiPhase::NotConfigured: h.wifi.setNotConfigured(); break;
+        case WifiPhase::Connecting: h.wifi.setConnecting(); break;
+        case WifiPhase::Connected: h.wifi.setConnected(); break;
+        case WifiPhase::Offline: h.wifi.setOffline(); break;
+        default: break;
+        }
+        openWifi(h);
+        const size_t before = h.platform.presents.size();
+        h.platform.push(InputEvent::RefreshPage);
+        h.step();
+        CHECK_EQ(h.wifi.cancel_setup_calls, 0);
+        CHECK_EQ(h.lastView().screen, Screen::Settings);
+        CHECK_EQ(h.lastView().settings_index, 0);
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+    }
+    // Connected token-grace tail (BLE session still up, PIN still set): the
+    // page stays the CONNECTED list and AI short is BACK, not CANCEL.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        h.wifi.setConnected("HOME", "192.168.1.42", "654321");
+        openWifi(h);
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
+        CHECK_EQ(h.lastView().wifi.pin, std::string("654321"));
+        const size_t before = h.platform.presents.size();
+        h.platform.push(InputEvent::RefreshPage);
+        h.step();
+        CHECK_EQ(h.wifi.cancel_setup_calls, 0);
+        CHECK_EQ(h.lastView().screen, Screen::Settings);
+        CHECK_EQ(h.platform.presents.size(), before + 1);
+    }
+    // WIFI info changes (BLE phase, PIN, error, pin clearing on Connected)
+    // trigger exactly one repaint each.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setOffline();
+        h.boot();
+        h.wifi.setNotConfigured();
+        h.wifi.setBle(WifiPhase::BleSetup);
+        openWifi(h);
+        size_t expected = h.platform.presents.size();
+
+        WifiInfo next = h.wifi.infoWith(WifiPhase::BleConnecting, "HOME");
+        next.pin = "123456";
+        h.wifi.poll_sequence.push_back(next);
+        h.step();
+        CHECK_EQ(h.platform.presents.size(), expected + 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleConnecting);
+        expected = h.platform.presents.size();
+        h.step();
+        CHECK_EQ(h.platform.presents.size(), expected);
+
+        next = h.wifi.infoWith(WifiPhase::BleFailed);
+        next.pin = "123456";
+        next.error = kWifiErrorConnect;
+        h.wifi.poll_sequence.push_back(next);
+        h.step();
+        CHECK_EQ(h.platform.presents.size(), expected + 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleFailed);
+        expected = h.platform.presents.size();
+
+        next = h.wifi.infoWith(WifiPhase::Connected, "HOME");
+        next.ip = "192.168.1.42";
+        next.pin.clear();
+        h.wifi.poll_sequence.push_back(next);
+        h.step();
+        CHECK_EQ(h.platform.presents.size(), expected + 1);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Connected);
+        CHECK_EQ(h.lastView().wifi.pin, std::string());
+        expected = h.platform.presents.size();
+
+        next = h.wifi.infoWith(WifiPhase::Connected, "HOME");
+        next.ip = "192.168.1.42";
+        next.pin = "654321";
+        h.wifi.poll_sequence.push_back(next);
+        h.step();
+        CHECK_EQ(h.platform.presents.size(), expected + 1);
+        CHECK_EQ(h.lastView().wifi.pin, std::string("654321"));
+    }
 }
 
 void testRefreshFailureAndRetryBookkeeping()
@@ -1692,139 +2052,177 @@ void testDashboardPageAndRefresh()
     CHECK_EQ(inv.platform.presents.size(), inv_enter + 1);
 }
 
-void testTimeSetupFlow()
+void testTimeInfoReadOnly()
 {
-    // Entering SETTINGS -> TIME starts the same setup AP/portal with the TIME
-    // tab as the default.
     Harness h;
     setClock(h, true, 12, 0);
+    h.wifi.setOffline("HOME");
     h.boot();
+    CHECK_EQ(h.lastView().screen, Screen::Dashboard);
     openSettings(h);
+
+    const int start_ble = h.wifi.start_ble_setup_calls;
+    const int cancel = h.wifi.cancel_setup_calls;
+    const int reconnect = h.wifi.reconnect_calls;
+    const int forget = h.wifi.forget_calls;
+    const int shutdown = h.wifi.shutdown_calls;
+    const int set_config = h.clock.set_config_calls;
+
+    // SETTINGS row 1 (TIME) enters the read-only TIME info page; no WiFi
+    // action is triggered and no session is started.
     h.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
     h.step();
-    CHECK_EQ(h.lastView().screen, Screen::TimeSetup);
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    CHECK(std::string(screenName(Screen::TimeInfo)) == "TIME");
     CHECK_EQ(h.lastView().settings_index, 1);
-    CHECK_EQ(h.wifi.start_setup_calls, 1);
-    CHECK_EQ(h.wifi.setup_request.default_time_tab, true);
-    CHECK_EQ(h.wifi.setup_info.active, true);
-    CHECK_EQ(h.lastView().time_setup.active, true);
-    CHECK_EQ(h.lastView().time_setup.ap_ssid, std::string("INKSTICK-TEST"));
+    CHECK_EQ(h.lastView().time.utc_offset_minutes, kDefaultUtcOffsetMinutes);
+    CHECK_EQ(h.lastView().time.refresh_minutes, kDefaultTimeRefreshMinutes);
+    CHECK_EQ(h.wifi.start_ble_setup_calls, start_ble);
+    CHECK_EQ(h.wifi.cancel_setup_calls, cancel);
+    CHECK_EQ(h.wifi.reconnect_calls, reconnect);
+    CHECK_EQ(h.wifi.forget_calls, forget);
+    CHECK_EQ(h.wifi.shutdown_calls, shutdown);
+    CHECK_EQ(h.clock.set_config_calls, set_config);
+    CHECK_EQ(h.lastView().wifi.phase, WifiPhase::Offline);
 
-    // The queued apply hook persists through the Clock seam.
-    TimeConfig next;
-    next.utc_offset_minutes = 330;
-    next.ntp_server1 = "time.example.com";
-    next.ntp_server2.clear();
-    next.refresh_minutes = 15;
-    std::string error;
-    CHECK(h.wifi.applySetupTimeConfig(next, error));
-    CHECK_EQ(h.clock.set_config_calls, 1);
-    CHECK(h.clock.config_state == next);
+    // Taps, UP/DOWN and swipes are ignored on TIME INFO: no repaint, no sound.
+    const size_t presents = h.platform.presents.size();
+    const size_t cues = h.platform.cues.size();
+    h.platform.pushTapLogical(Layout::Landscape, 400, 240);
+    h.step();
+    h.platform.pushTapLogical(Layout::Landscape, 248, 258);  // WIFI button slot
+    h.step();
+    h.platform.push(InputEvent::NextPage);
+    h.step();
+    h.platform.push(InputEvent::PreviousPage);
+    h.step();
+    h.platform.push(InputEvent::SwipeLeft);
+    h.step();
+    h.platform.push(InputEvent::SwipeRight);
+    h.step();
+    CHECK_EQ(h.platform.presents.size(), presents);
+    CHECK_EQ(h.platform.cues.size(), cues);
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    CHECK_EQ(h.wifi.start_ble_setup_calls, start_ble);
+    CHECK_EQ(h.wifi.cancel_setup_calls, cancel);
+    CHECK_EQ(h.wifi.reconnect_calls, reconnect);
+    CHECK_EQ(h.wifi.forget_calls, forget);
 
-    // AI cancels: the unified setup portal/AP are cancelled, back to SETTINGS.
+    // AI short returns to SETTINGS row 1.
     h.platform.push(InputEvent::RefreshPage);
     h.step();
     CHECK_EQ(h.lastView().screen, Screen::Settings);
     CHECK_EQ(h.lastView().settings_index, 1);
-    CHECK_EQ(h.wifi.cancel_setup_calls, 1);
-    CHECK_EQ(h.wifi.reconnect_calls, 1);
-    CHECK_EQ(h.wifi.setup_info.active, false);
+    CHECK_EQ(h.platform.presents.size(), presents + 1);
 
-    // Saved settings: stay on the QR page during the grace period, then open
-    // the DASHBOARD page and cancel the setup session.
-    Harness s;
-    setClock(s, true, 12, 0);
-    s.boot();
-    openSettings(s);
-    s.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
-    s.step();
-    s.wifi.setup_info.saved = true;
-    s.step();
-    CHECK_EQ(s.lastView().screen, Screen::TimeSetup);
-    CHECK_EQ(s.wifi.cancel_setup_calls, 0);
-    s.platform.now_us += 5000000;
-    s.step();
-    CHECK_EQ(s.lastView().screen, Screen::Dashboard);
-    CHECK_EQ(s.wifi.cancel_setup_calls, 1);
-    CHECK_EQ(s.wifi.reconnect_calls, 1);
+    // POWER menu opened from TIME INFO: CANCEL returns to TIME INFO (not
+    // SETTINGS) and keeps the row.
+    h.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
+    h.step();
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    h.platform.push(InputEvent::EnterDeepSleep);
+    h.step();
+    CHECK_EQ(h.lastView().screen, Screen::PowerMenu);
+    h.platform.push(InputEvent::NextPage);
+    h.step();
+    h.platform.push(InputEvent::NextPage);
+    h.step();
+    CHECK_EQ(h.lastView().power_menu_index, 2);
+    h.platform.push(InputEvent::RefreshPage);
+    h.step();
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    CHECK_EQ(h.lastView().settings_index, 1);
+    CHECK_EQ(h.wifi.start_ble_setup_calls, start_ble);
+    CHECK_EQ(h.wifi.cancel_setup_calls, cancel);
+    CHECK_EQ(h.wifi.reconnect_calls, reconnect);
+    CHECK_EQ(h.wifi.forget_calls, forget);
+    CHECK_EQ(h.wifi.shutdown_calls, shutdown);
+    CHECK_EQ(h.platform.enter_sleep_calls, 0);
+    CHECK_EQ(h.platform.power_off_calls, 0);
 
-    // Setup timeout returns to SETTINGS and stops AP/portal.
-    Harness t;
-    setClock(t, true, 12, 0);
-    t.boot();
-    openSettings(t);
-    t.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
-    t.step();
-    t.wifi.setup_info.active = false;
-    t.wifi.setup_info.timed_out = true;
-    t.step();
-    CHECK_EQ(t.lastView().screen, Screen::Settings);
-    CHECK_EQ(t.lastView().settings_index, 1);
-    CHECK_EQ(t.wifi.cancel_setup_calls, 1);
-    CHECK_EQ(t.wifi.reconnect_calls, 1);
+    // Changing the Clock config updates what the read-only page renders (no
+    // device-side editing; InkPost writes it).
+    h.clock.config_state.utc_offset_minutes = 330;
+    h.clock.config_state.ntp_server1 = "time.example.com";
+    h.clock.config_state.ntp_server2.clear();
+    h.clock.config_state.refresh_minutes = 15;
+    h.platform.push(InputEvent::RefreshPage);
+    h.step();  // back to SETTINGS
+    h.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
+    h.step();
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    CHECK_EQ(h.lastView().time.utc_offset_minutes, 330);
+    CHECK_EQ(h.lastView().time.ntp_server1, std::string("time.example.com"));
+    CHECK_EQ(h.lastView().time.ntp_server2, std::string());
+    CHECK_EQ(h.lastView().time.refresh_minutes, 15);
+    CHECK_EQ(h.clock.set_config_calls, set_config);
+}
 
-    // AP/portal failure shows the failed setup page.
-    Harness f;
-    setClock(f, true, 12, 0);
-    f.wifi.start_setup_result = false;
-    f.boot();
-    openSettings(f);
-    f.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
-    f.step();
-    CHECK_EQ(f.lastView().screen, Screen::TimeSetup);
-    CHECK_EQ(f.lastView().time_setup.active, false);
-    CHECK_EQ(f.lastView().time_setup.error, std::string("SETUP FAILED"));
-    CHECK_EQ(f.wifi.start_setup_calls, 1);
-    f.platform.push(InputEvent::RefreshPage);
-    f.step();
-    CHECK_EQ(f.lastView().screen, Screen::Settings);
-
-    // Successful WiFi provisioning from the WIFI tab also ends a TIME setup
-    // session; the device lands on the WiFi status page.
-    Harness w;
-    setClock(w, true, 12, 0);
-    w.boot();
-    openSettings(w);
-    w.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
-    w.step();
-    w.wifi.setup_info = SetupPortalInfo{};
-    w.wifi.state.phase = WifiPhase::Connected;
-    w.wifi.state.ap_active = false;
-    w.wifi.state.ap_ssid.clear();
-    w.wifi.state.ip = "192.168.1.20";
-    w.step();
-    CHECK_EQ(w.lastView().screen, Screen::Wifi);
-    CHECK_EQ(w.lastView().wifi.phase, WifiPhase::Connected);
-    CHECK_EQ(w.wifi.reconnect_calls, 0);
-
-    // TIME save in a WIFI-entry session does not end that session.
-    Harness n;
-    setClock(n, true, 12, 0);
-    n.boot();
-    openWifi(n);
-    n.platform.pushTapLogical(Layout::Landscape, kWifiButtonX, kWifiButton0Y);
-    n.step();
-    CHECK_EQ(n.wifi.setup_request.default_time_tab, false);
-    n.wifi.setup_info.saved = true;
-    n.step();
-    CHECK_EQ(n.lastView().screen, Screen::Wifi);
-    CHECK_EQ(n.wifi.cancel_setup_calls, 0);
-
-    // Entering SLEEP from the setup page stops the portal before handing off.
-    Harness d;
-    setClock(d, true, 12, 0);
-    d.boot();
-    openSettings(d);
-    d.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
-    d.step();
-    d.platform.push(InputEvent::EnterDeepSleep);
-    d.step();
-    CHECK_EQ(d.lastView().screen, Screen::PowerMenu);
-    d.platform.push(InputEvent::RefreshPage);  // SLEEP (default)
-    d.step();
-    CHECK_EQ(d.wifi.shutdown_calls, 1);
-    CHECK_EQ(d.clock.shutdown_calls, 1);
-    CHECK_EQ(d.platform.enter_sleep_calls, 1);
+void testSleepAndPowerOffFromBlePage()
+{
+    // SLEEP from the BLE pairing page still runs the existing power sequence:
+    // SLEEP page -> system beep -> wifi shutdown -> clock shutdown -> HAL.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setNotConfigured();
+        h.boot();
+        CHECK_EQ(h.lastView().screen, Screen::Wifi);
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleSetup);
+        h.platform.push(InputEvent::EnterDeepSleep);
+        h.step();
+        CHECK_EQ(h.lastView().screen, Screen::PowerMenu);
+        h.platform.push(InputEvent::RefreshPage);  // SLEEP (default)
+        h.step();
+        CHECK_EQ(h.lastView().screen, Screen::Sleeping);
+        CHECK_EQ(h.platform.enter_sleep_calls, 1);
+        CHECK_EQ(h.wifi.shutdown_calls, 1);
+        CHECK_EQ(h.clock.shutdown_calls, 1);
+        const int i_page = lastCallIndex(h.platform.calls, "present:SLEEP");
+        const int i_sound = lastCallIndex(h.platform.calls, "sound:system");
+        const int i_wifi = lastCallIndex(h.platform.calls, "wifi_shutdown");
+        const int i_clock = lastCallIndex(h.platform.calls, "clock_shutdown");
+        const int i_sleep = lastCallIndex(h.platform.calls, "enterDeepSleep");
+        CHECK(i_page >= 0);
+        CHECK(i_sound > i_page);
+        CHECK(i_wifi > i_sound);
+        CHECK(i_clock > i_wifi);
+        CHECK(i_sleep > i_clock);
+    }
+    // POWER OFF from the BLE pairing page: confirming still shuts down BLE/WiFi
+    // and SNTP before dropping the rails.
+    {
+        Harness h;
+        setClock(h, true, 12, 0);
+        h.wifi.setNotConfigured();
+        h.boot();
+        CHECK_EQ(h.lastView().wifi.phase, WifiPhase::BleSetup);
+        h.platform.push(InputEvent::EnterDeepSleep);
+        h.step();
+        h.platform.push(InputEvent::NextPage);  // POWER OFF row
+        h.step();
+        h.platform.push(InputEvent::RefreshPage);  // POWER OFF? confirm
+        h.step();
+        CHECK_EQ(h.lastView().screen, Screen::PowerOffConfirm);
+        h.platform.pushTapLogical(Layout::Landscape, kConfirmPowerOffX, kConfirmPowerOffY);
+        h.step();
+        CHECK_EQ(h.lastView().screen, Screen::PoweredOff);
+        CHECK_EQ(h.platform.power_off_calls, 1);
+        CHECK_EQ(h.wifi.shutdown_calls, 1);
+        CHECK_EQ(h.clock.shutdown_calls, 1);
+        const int i_page = lastCallIndex(h.platform.calls, "present:POWER OFF");
+        const int i_delay = lastCallIndex(h.platform.calls, "delay:400");
+        const int i_sound = lastCallIndex(h.platform.calls, "sound:system");
+        const int i_wifi = lastCallIndex(h.platform.calls, "wifi_shutdown");
+        const int i_clock = lastCallIndex(h.platform.calls, "clock_shutdown");
+        const int i_power = lastCallIndex(h.platform.calls, "powerOff");
+        CHECK(i_page >= 0);
+        CHECK(i_delay > i_page);
+        CHECK(i_sound > i_delay);
+        CHECK(i_wifi > i_sound);
+        CHECK(i_clock > i_wifi);
+        CHECK(i_power > i_clock);
+    }
 }
 
 }  // namespace
@@ -1841,8 +2239,9 @@ int main()
     testPowerMenuConfirmAndPowerOff();
     testDeepSleepFlow();
     testEnterDeepSleepSyncsOrientation();
-    testWifiActionsAndSnapshotRefresh();
-    testWifiCancelRaceAndBack();
+    testBootBleAutoEntry();
+    testWifiButtonsAndSetupStart();
+    testWifiBleCancelAndBack();
     testRefreshFailureAndRetryBookkeeping();
     testPowerOffDayNightAndFailure();
     testTapCoordinateTransformAcrossLayouts();
@@ -1850,7 +2249,8 @@ int main()
     testOrientationReadFailureRetries();
     testArrivalBellAcrossPaths();
     testDashboardPageAndRefresh();
-    testTimeSetupFlow();
+    testTimeInfoReadOnly();
+    testSleepAndPowerOffFromBlePage();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

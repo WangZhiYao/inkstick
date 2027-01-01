@@ -20,7 +20,7 @@ constexpr int kPortH = 800;
 
 constexpr Screen kScreens[] = {
     Screen::Menu,     Screen::LightDay, Screen::Dashboard,      Screen::Settings,
-    Screen::TimeSetup, Screen::Wifi,    Screen::Device,    Screen::About,
+    Screen::TimeInfo, Screen::Wifi,     Screen::Device,         Screen::About,
     Screen::PowerMenu, Screen::PowerOffConfirm, Screen::Sleeping, Screen::PoweredOff,
 };
 constexpr Layout kLayouts[] = {
@@ -29,9 +29,12 @@ constexpr Layout kLayouts[] = {
     Layout::PortraitCW,
     Layout::PortraitCCW,
 };
+// Keep in WifiPhase enum order: the independent specification table below is
+// indexed by static_cast<int>(phase).
 constexpr WifiPhase kPhases[] = {
-    WifiPhase::NotConfigured, WifiPhase::Connecting, WifiPhase::Connected,
-    WifiPhase::Setup,         WifiPhase::Failed,     WifiPhase::Offline,
+    WifiPhase::NotConfigured, WifiPhase::Connecting,    WifiPhase::Connected,
+    WifiPhase::Offline,       WifiPhase::BleSetup,      WifiPhase::BleConnecting,
+    WifiPhase::BleFailed,
 };
 
 int logicalWidth(Layout layout)
@@ -90,18 +93,20 @@ Rect expectedWifiRect(Layout layout, int slot)
 
 WifiButtonAction expectedWifiAction(WifiPhase phase, int slot)
 {
-    // NotConfigured / Connecting / Connected / Setup / Failed / Offline
-    static constexpr WifiButtonAction kActions[6][3] = {
+    // NotConfigured / Connecting / Connected / Offline / BleSetup /
+    // BleConnecting / BleFailed.
+    static constexpr WifiButtonAction kActions[7][3] = {
         {WifiButtonAction::StartSetup, WifiButtonAction::None, WifiButtonAction::None},
         {WifiButtonAction::None, WifiButtonAction::None, WifiButtonAction::None},
         {WifiButtonAction::Reconnect, WifiButtonAction::Forget, WifiButtonAction::None},
-        {WifiButtonAction::None, WifiButtonAction::None, WifiButtonAction::None},
-        {WifiButtonAction::None, WifiButtonAction::None, WifiButtonAction::None},
         {WifiButtonAction::Reconnect, WifiButtonAction::StartSetup,
          WifiButtonAction::Forget},
+        {WifiButtonAction::None, WifiButtonAction::None, WifiButtonAction::None},
+        {WifiButtonAction::None, WifiButtonAction::None, WifiButtonAction::None},
+        {WifiButtonAction::None, WifiButtonAction::None, WifiButtonAction::None},
     };
     const int phase_index = static_cast<int>(phase);
-    if (phase_index < 0 || phase_index >= 6 || slot < 0 || slot >= 3) {
+    if (phase_index < 0 || phase_index >= 7 || slot < 0 || slot >= 3) {
         return WifiButtonAction::None;
     }
     return kActions[phase_index][slot];
@@ -162,7 +167,7 @@ Hit expectedHit(Screen screen, Layout layout, WifiPhase phase, int x, int y)
     }
     case Screen::LightDay:
     case Screen::Dashboard:
-    case Screen::TimeSetup:
+    case Screen::TimeInfo:
     case Screen::Device:
     case Screen::Sleeping:
     case Screen::PoweredOff:
@@ -448,7 +453,7 @@ void testTargetedBoundaries()
     }
 
     // Content and transient screens ignore taps everywhere.
-    for (Screen screen : {Screen::LightDay, Screen::Device,
+    for (Screen screen : {Screen::LightDay, Screen::Device, Screen::TimeInfo,
                           Screen::Sleeping, Screen::PoweredOff}) {
         for (Layout layout : kLayouts) {
             CHECK_EQ(hitTest(screen, layout, WifiPhase::Offline, 30, 210).kind, HitKind::None);
@@ -618,8 +623,8 @@ void testWifiButtonsAndActions()
             const Rect rect = wifiButtonRect(layout, slot);
             const int cx = rect.x + rect.w / 2;
             const int cy = rect.y + rect.h / 2;
-            for (WifiPhase phase : {WifiPhase::Setup, WifiPhase::Connecting,
-                                    WifiPhase::Failed}) {
+            for (WifiPhase phase : {WifiPhase::Connecting, WifiPhase::BleSetup,
+                                    WifiPhase::BleConnecting, WifiPhase::BleFailed}) {
                 CHECK_EQ(hitTest(Screen::Wifi, layout, phase, cx, cy).kind, HitKind::None);
             }
         }

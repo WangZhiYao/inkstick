@@ -5,10 +5,11 @@
 #include <utility>
 #include <vector>
 
-// Pure application/x-www-form-urlencoded parser + credential validation used
-// by the captive portal /connect handler. Parsing is strict: fields are split
-// on '&' and matched by exact key (no substring matching), percent escapes
-// must be well-formed, and embedded NUL bytes are rejected.
+// Pure application/x-www-form-urlencoded parser + credential validation shared
+// by wifi_esp (credentials received over BLE) and time_settings (form helper).
+// Parsing is strict: fields are split on '&' and matched by exact key (no
+// substring matching), percent escapes must be well-formed, and embedded NUL
+// bytes are rejected.
 namespace portal_form {
 
 using Fields = std::vector<std::pair<std::string, std::string>>;

@@ -6,7 +6,8 @@
 #include "portal_form.h"
 
 // User-configurable clock/time-page settings shared by Clock (offset + NTP),
-// the DASHBOARD page (offset + refresh interval) and the TIME portal form.
+// the DASHBOARD page (offset + refresh interval) and the read-only TIME info
+// page / form helper.
 //
 // The PCF8563 still stores UTC. `utc_offset_minutes` is a fixed UTC offset in
 // 15-minute steps (no DST database on the device): e.g. UTC+08:00 = 480,
@@ -19,18 +20,17 @@ constexpr int kUtcOffsetStepMinutes = 15;
 constexpr int kDefaultTimeRefreshMinutes = 5;
 constexpr int kMaxNtpServerBytes = 63;
 
-// Refresh intervals offered by the TIME portal (minutes).
+// Refresh intervals offered by the TIME info page / form helper (minutes).
 constexpr int kTimeRefreshOptions[] = {1, 5, 15, 30, 60};
 constexpr int kTimeRefreshOptionCount =
     static_cast<int>(sizeof(kTimeRefreshOptions) / sizeof(kTimeRefreshOptions[0]));
 
-// User-facing errors shared by the portal JSON and the device screen/log.
+// User-facing errors shared by the time settings form/validation and logs.
 constexpr char kTimeErrorOffset[] = "INVALID TIMEZONE";
 constexpr char kTimeErrorNtp[] = "INVALID NTP SERVER";
 constexpr char kTimeErrorRefresh[] = "INVALID REFRESH";
 constexpr char kTimeErrorSave[] = "SETTINGS NOT SAVED";
 constexpr char kTimeErrorBusy[] = "SAVE IN PROGRESS";
-constexpr char kTimeErrorPortalClosed[] = "PORTAL CLOSED";
 constexpr char kTimeErrorPayloadTooLarge[] = "REQUEST TOO LARGE";
 constexpr char kTimeErrorEmptyRequest[] = "EMPTY REQUEST";
 constexpr char kTimeErrorIncompleteRequest[] = "INCOMPLETE REQUEST";
@@ -70,7 +70,7 @@ std::string trim(std::string_view text);
 // strings on failure.
 bool validate(const TimeConfig &config, std::string &error);
 
-// Parses the TIME portal form (`offset`, `ntp1`, `ntp2`, `refresh`). Values
+// Parses the TIME settings form (`offset`, `ntp1`, `ntp2`, `refresh`). Values
 // are trimmed; invalid/missing fields return false with a kTimeError* string.
 bool parseForm(const portal_form::Fields &fields, TimeConfig &out, std::string &error);
 

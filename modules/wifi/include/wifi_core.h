@@ -7,32 +7,39 @@
 #include "wifi_types.h"
 
 // Pure WiFi provisioning state machine. No ESP-IDF dependencies: the ESP
-// adapter feeds driver/portal events with a monotonic clock and executes the
+// adapter feeds driver/BLE events with a monotonic clock and executes the
 // returned actions from the main task, reporting the few asynchronous results
-// (NVS save, connect-request failure, setup-service start failure) back.
+// (NVS save, connect-request failure, BLE-service start failure) back.
 //
 // One instance is the single owner of:
-//   - phases (NotConfigured / Connecting / Connected / Setup / Failed / Offline),
+//   - phases (NotConfigured / Connecting / Connected / Offline / BleSetup /
+//     BleConnecting / BleFailed),
 //   - stored / pending / active credentials (never mixed),
-//   - retry attempts (3 total for boot / reconnect / post-drop; none for portal
-//     attempts, which go straight to Failed with the portal kept open),
-//   - per-attempt connect/DHCP timeout, setup inactivity timeout (180 s) and
-//     setup hard cap (600 s),
+//   - the BLE pairing session (PIN, activity timers, secure-session flag,
+//     token grace),
+//   - retry attempts (3 total for boot / reconnect / post-drop; BLE failures
+//     do not auto-retry: the BLE session stays up in BleFailed for the phone
+//     to pick another network),
+//   - per-attempt connect/DHCP timeout (20 s), retry backoff (300 ms),
+//     reconnect disconnect-ack wait (1.5 s),
+//   - BLE timeouts: battery 180 s idle (exempt once the secure session is
+//     established) + 600 s hard cap; USB has no limit. After a successful
+//     connection the BLE session stays up for the device-token endpoint and
+//     stops ~500 ms after the token is issued, or 30 s after Connected if the
+//     token was never fetched (device stays Connected; pairing incomplete),
 //   - stale-event guards (events are only accepted when an attempt is really in
-//     flight / a link is really connected),
-//   - portal activity / AP SSID snapshot for WifiInfo.
-
-// User-facing errors produced by the core that are not shared portal strings
-// (those live in wifi_types.h).
+//     flight / a link is really connected / a BLE session is really active).
 
 // Tunables (also the production defaults; tests may override via WifiCoreConfig
 // or use the defaults and drive the clock explicitly).
-constexpr int64_t kWifiSetupInactivityTimeoutUs = 180LL * 1000 * 1000;  // 3 min idle
-constexpr int64_t kWifiSetupHardCapUs = 600LL * 1000 * 1000;            // 10 min AP
-constexpr int64_t kWifiConnectTimeoutUs = 20LL * 1000 * 1000;           // assoc + DHCP
-constexpr int64_t kWifiRetryDelayUs = 300LL * 1000;                     // retry backoff
-constexpr int64_t kWifiReconnectDisconnectTimeoutUs = 1500LL * 1000;    // wait ack
-constexpr int kWifiMaxConnectAttempts = 3;                              // initial + 2
+constexpr int64_t kBleIdleTimeoutUs = 180LL * 1000 * 1000;        // 3 min idle
+constexpr int64_t kBleHardCapUs = 600LL * 1000 * 1000;            // 10 min cap
+constexpr int64_t kBleTokenTimeoutUs = 30LL * 1000 * 1000;        // wait for token
+constexpr int64_t kBleTokenStopDelayUs = 500LL * 1000;            // after token
+constexpr int64_t kWifiConnectTimeoutUs = 20LL * 1000 * 1000;     // assoc + DHCP
+constexpr int64_t kWifiRetryDelayUs = 300LL * 1000;               // retry backoff
+constexpr int64_t kWifiReconnectDisconnectTimeoutUs = 1500LL * 1000;  // wait ack
+constexpr int kWifiMaxConnectAttempts = 3;                        // initial + 2
 
 struct WifiCredentials {
     std::string ssid;
@@ -47,8 +54,10 @@ struct WifiCredentials {
 };
 
 struct WifiCoreConfig {
-    int64_t setup_inactivity_timeout_us = kWifiSetupInactivityTimeoutUs;
-    int64_t setup_hard_cap_us = kWifiSetupHardCapUs;
+    int64_t ble_idle_timeout_us = kBleIdleTimeoutUs;
+    int64_t ble_hard_cap_us = kBleHardCapUs;
+    int64_t ble_token_timeout_us = kBleTokenTimeoutUs;
+    int64_t ble_token_stop_delay_us = kBleTokenStopDelayUs;
     int64_t connect_timeout_us = kWifiConnectTimeoutUs;
     int64_t retry_delay_us = kWifiRetryDelayUs;
     int64_t reconnect_disconnect_timeout_us = kWifiReconnectDisconnectTimeoutUs;
@@ -56,9 +65,13 @@ struct WifiCoreConfig {
 };
 
 enum class WifiEventType {
-    StaDisconnected,  // driver/WIFI_EVENT_STA_DISCONNECTED (reason)
-    GotIp,            // IP_EVENT_STA_GOT_IP (ip)
-    PortalConnect,    // phone submitted credentials on the portal
+    StaDisconnected,  // driver/WIFI_EVENT_STA_DISCONNECTED (reason); ignored during BLE
+    GotIp,            // IP_EVENT_STA_GOT_IP (ip); ignored during BLE
+    BleCredReceived,  // provisioning manager received credentials from the phone
+    BleCredFailed,    // manager exhausted wifi_conn_attempts for those credentials
+    BleConnected,     // manager got an IP; carries `ip` and a fresh 64-hex `token`
+    BleSecureSession, // SRP6a secure session established (exempts idle timeout)
+    BleTokenIssued,   // the device-token endpoint served the token to the phone
 };
 
 struct WifiEvent {
@@ -66,6 +79,7 @@ struct WifiEvent {
     int reason = 0;
     std::string ip;
     WifiCredentials creds;
+    std::string token;  // 64-char lowercase hex, only for BleConnected
     // Driver events are stamped by the adapter with the connect generation
     // current when they were enqueued; late events from an older association
     // are ignored. 0 means "unstamped" (pure host tests / synthetic events).
@@ -73,59 +87,68 @@ struct WifiEvent {
 
     static WifiEvent disconnected(int reason);
     static WifiEvent gotIp(std::string ip);
-    static WifiEvent portalConnect(std::string ssid, std::string password);
+    static WifiEvent bleCredReceived(std::string ssid, std::string password);
+    static WifiEvent bleCredFailed();
+    static WifiEvent bleConnected(std::string ip, std::string token);
+    static WifiEvent bleSecureSession();
+    static WifiEvent bleTokenIssued();
 };
 
-// Explicit effects for the ESP adapter. All AP/portal/HTTP/DNS/NVS/STA
-// teardown, start and connect operations are driven by these actions on the
-// main task; the core never touches hardware or NVS itself.
+// Explicit effects for the ESP adapter. All BLE/NVS/STA teardown, start and
+// connect operations are driven by these actions on the main task; the core
+// never touches hardware or NVS itself.
 enum class WifiActionType {
-    ApplyStaConfig,      // program STA config with `creds` (full 32B SSID / 64B PSK)
-    ConnectSta,          // esp_wifi_connect()
-    DisconnectSta,       // esp_wifi_disconnect()
-    ClearStaConfig,      // wipe STA config (forget)
-    StartSetupServices,  // SoftAP + HTTP + DNS; failure reported via onSetupStartFailed()
-    StopSetupServices,   // HTTP + DNS stopped, AP off, STA-only mode restored
-    RestoreStaMode,      // ensure STA-only mode and WiFi started (setup-start rollback)
-    SaveCredentials,     // persist `creds` to NVS; result reported via onSaveResult()
-    StopWifiDriver,      // stop/deinit WiFi driver (shutdown)
+    ApplyStaConfig,        // program STA config with `creds` (full 32B SSID / 64B PSK)
+    ConnectSta,            // esp_wifi_connect()
+    DisconnectSta,         // esp_wifi_disconnect()
+    ClearStaConfig,        // wipe STA config (forget)
+    StartBleServices,      // start network_provisioning BLE session; failure -> onBleStartFailed()
+    StopBleServices,       // our StopBleProvisioning: manager deinit, restore RAM storage, STA mode
+    ResetBleProvisioningState,  // network_prov_mgr_reset_wifi_sm_state_on_failure()
+    SaveCredentials,       // atomically persist wifi_ssid + wifi_pass + device_token (one commit)
+    StopWifiDriver,        // stop/deinit WiFi driver (shutdown)
 };
 
 struct WifiAction {
     WifiActionType type = WifiActionType::ConnectSta;
     WifiCredentials creds;
+    std::string token;  // only for SaveCredentials
 
     static WifiAction simple(WifiActionType type);
     static WifiAction withCredentials(WifiActionType type, const WifiCredentials &creds);
+    static WifiAction saveCredentials(const WifiCredentials &creds, const std::string &token);
 };
 
 // Why a result happened. Used by the adapter for precise logging and by tests
 // to assert the exact transition without guessing from timing.
 enum class WifiNotice {
     None,
-    // setup lifecycle
-    SetupStarted,
-    SetupStartFailed,
-    SetupCancelled,
+    // BLE session lifecycle
+    BleStarted,
+    BleStartFailed,
+    BleStartRejected,        // rejected from Connecting/Connected
+    BleCancelled,
     CancelIgnoredConnected,  // cancel arrived after Connected: safe no-op
-    // portal connect attempts
-    PortalConnectAccepted,
-    PortalConnectIgnored,    // busy (attempt in flight) or portal not active
+    // BLE provisioning events
+    BleCredsAccepted,
+    BleCredsIgnored,         // not in BleSetup/BleFailed or empty SSID
+    BleCredFailed,           // -> BleFailed, ResetBleProvisioningState emitted
+    BleTokenIssued,          // accepted; 500 ms stop grace scheduled
+    BleTokenStop,            // token grace elapsed -> StopBleServices (stays Connected)
+    BleTokenTimeout,         // 30 s after Connected without token -> StopBleServices
+    BleIdleTimeout,          // 180 s idle on battery without a secure session
+    BleHardCapTimeout,       // 600 s BLE hard cap on battery
     StaConnected,
-    SaveFailed,
+    SaveFailed,              // NVS save failed -> Offline/NotConfigured + error
     // connection failures / retries
     StaDropped,              // connected link dropped -> reconnect attempt 1
-    RetryScheduled,          // non-portal attempt failed; retry pending
-    AttemptsExhausted,       // non-portal attempts exhausted -> Offline
-    PortalAttemptFailed,     // portal attempt failed -> Failed, AP/portal stays
+    RetryScheduled,          // attempt failed; retry pending
+    AttemptsExhausted,       // attempts exhausted -> Offline
     ConnectTimeout,          // per-attempt assoc/DHCP timeout (check phase/attempt)
-    // setup timers
-    SetupIdleTimeout,        // 180 s without any HTTP request
-    SetupHardCapTimeout,     // 600 s since AP start (even with activity)
     // reconnect
     ReconnectDisconnectTimeout,  // disconnect ack wait elapsed; proceeding
     ReconnectRequested,
-    ReconnectRejected,       // no stored credentials
+    ReconnectRejected,       // no stored credentials / BLE session active
     // other commands
     CredentialsForgotten,
     Shutdown,
@@ -142,9 +165,9 @@ class WifiCore {
 public:
     explicit WifiCore(WifiCoreConfig config = WifiCoreConfig{});
 
-    // Setup SoftAP SSID (INKSTICK-<MAC>) for WifiInfo::ap_ssid while the portal
-    // is active. Set once during init before boot()/initFailed().
-    void setApSsid(std::string ap_ssid);
+    // Setup BLE broadcast name (INKSTICK-<MAC3>) for WifiInfo::ble_name. Set
+    // once during init before boot()/initFailed().
+    void setBleName(std::string ble_name);
 
     // ---- lifecycle / commands (main task only) -----------------------------
     // Starts the boot auto-connect episode when stored credentials exist.
@@ -153,10 +176,18 @@ public:
     // + kWifiErrorSetup, no actions).
     WifiResult initFailed(const WifiCredentials &stored);
 
-    WifiResult startSetup(int64_t now_us);
-    // Rollback after StartSetupServices failed: restores STA mode/start, keeps
-    // stored credentials, phase Offline/NotConfigured, error kWifiErrorSetup.
-    WifiResult onSetupStartFailed();
+    // Starts a BLE pairing session from NotConfigured/Offline (Online
+    // reconfiguration is rejected: Connecting -> kWifiErrorBusy, Connected ->
+    // kWifiErrorForgetFirst). Idempotent while a BLE session is already active.
+    // `pin` is the six-digit PIN generated by the adapter for this session.
+    WifiResult startBleSetup(int64_t now_us, bool external_power, std::string pin);
+    // Rollback after StartBleServices failed: stops any partial BLE service,
+    // keeps stored credentials, returns to Offline/NotConfigured with
+    // kWifiErrorSetup.
+    WifiResult onBleStartFailed();
+    // Stops an active BLE session and returns to Offline/NotConfigured (stored
+    // state). No-op while Connected (CancelIgnoredConnected). StopBleServices
+    // is emitted before DisconnectSta when a BLE connect may be in flight.
     WifiResult cancelSetup();
     WifiResult reconnect(int64_t now_us);
     WifiResult forget();
@@ -168,12 +199,14 @@ public:
     // retry re-applies the credentials before ConnectSta (the driver may still
     // hold an empty/old STA config after a rejected set_config).
     WifiResult onConnectActionFailed(int64_t now_us, bool config_failed = false);
-    // Result of the SaveCredentials action emitted after a portal GOT_IP.
-    WifiResult onSaveResult(bool saved);
-    // Drains timers (connect timeout, retry delay, setup idle / hard cap).
-    // last_activity_us is the monotonic timestamp of the last portal HTTP request
-    // (0 when no portal request has happened).
-    WifiResult poll(int64_t now_us, int64_t last_activity_us);
+    // Result of the SaveCredentials action emitted after a BLE connection.
+    // On failure the new credentials/token are not committed (old stored
+    // credentials/token stay), BLE stops and STA disconnects; phase becomes
+    // Offline/NotConfigured with kWifiErrorSave.
+    WifiResult onSaveResult(bool saved, int64_t now_us);
+    // Drains timers (connect timeout, retry delay, reconnect ack wait, BLE idle
+    // / hard cap / token grace / token timeout).
+    WifiResult poll(int64_t now_us);
 
     // Records a user-facing error without changing state (e.g. NVS erase failed
     // in forget()).
@@ -181,50 +214,61 @@ public:
 
     // ---- observation ---------------------------------------------------------
     // Snapshot derived from core state; the adapter publishes a copy under its
-    // own mutex so HTTP /status and the UI can read it from other tasks.
+    // own mutex so the UI can read it from other tasks.
     WifiInfo info() const;
     int attemptNumber() const { return attempt_; }
     int maxAttempts() const { return config_.max_attempts; }
     uint32_t connectGeneration() const { return connect_generation_; }
     bool hasStoredCredentials() const { return !stored_.ssid.empty(); }
-    bool portalActive() const { return portal_active_; }
+    bool bleActive() const { return ble_active_; }
 
 private:
     WifiResult attemptFailed(int64_t now_us, bool disconnect_needed, bool timed_out);
     void pushConnect(WifiResult &result);
     std::string displaySsid() const;
     void clearAttemptState();
-    void clearPortalState();
+    void clearBleState();
+    // Stops the active BLE session because of a timeout/token grace. Returns
+    // StopBleServices (+ DisconnectSta when a connect may be in flight) and
+    // restores Connected or the stored resting state.
+    void stopBleSession(WifiResult &result, WifiNotice notice, bool disconnect_if_connecting);
 
     WifiCoreConfig config_;
-    std::string ap_ssid_;
+    std::string ble_name_;
 
     // Credential sets are intentionally separate: stored = last committed NVS
-    // credentials; pending = portal submission awaiting save; active = the
-    // credentials of the current attempt.
+    // credentials; pending = credentials received over BLE awaiting save;
+    // active = the credentials of the current attempt.
     WifiCredentials stored_;
     WifiCredentials pending_;
     WifiCredentials active_;
 
     WifiPhase phase_ = WifiPhase::NotConfigured;
-    bool portal_active_ = false;
-    bool in_flight_ = false;           // connect request outstanding
+    bool ble_active_ = false;          // BLE session up (including token grace)
+    bool external_power_ = false;      // sampled at BLE session start
+    bool secure_session_ = false;      // SRP6a session established
+    bool token_ready_ = false;         // save succeeded; token servable
+    bool token_issued_ = false;        // endpoint served the token
+    bool in_flight_ = false;           // connect request outstanding (non-BLE)
     bool awaiting_disconnect_ = false; // reconnect wants disconnect ack first
     bool retry_pending_ = false;       // waiting retry_delay before next connect
     bool retry_apply_config_ = false;  // retry must re-send ApplyStaConfig first
-    uint32_t connect_generation_ = 1;  // increments whenever ConnectSta is emitted
-    bool saving_ = false;              // portal GOT_IP accepted; waiting for NVS
+    uint32_t connect_generation_ = 1;  // increments whenever a connect is emitted
+    bool saving_ = false;              // BLE GOT_IP accepted; waiting for NVS
     bool shutdown_done_ = false;
 
     int attempt_ = 0;  // 1..max_attempts, 0 = idle
     int64_t attempt_started_us_ = 0;
     int64_t retry_at_us_ = 0;
     int64_t reconnect_deadline_us_ = 0;
-    int64_t setup_started_us_ = 0;
-    int64_t last_activity_us_ = 0;
+    int64_t ble_started_us_ = 0;
+    int64_t ble_last_activity_us_ = 0;
+    int64_t ble_connected_us_ = 0;
+    int64_t token_issued_us_ = 0;
 
-    std::string pending_ip_;  // held between GOT_IP and save result
-    std::string ip_;          // exposed only while phase_ == Connected
+    std::string pin_;
+    std::string pending_ip_;     // held between BleConnected and save result
+    std::string pending_token_;  // held between BleConnected and save result
+    std::string ip_;             // exposed only while phase_ == Connected
     std::string error_;
-    std::string failed_ssid_;  // attempted SSID shown while phase_ == Failed
 };

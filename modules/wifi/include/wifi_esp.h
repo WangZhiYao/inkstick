@@ -17,8 +17,7 @@ public:
     bool init() override;
     void poll() override;
     WifiInfo info() const override;
-    bool startSetup(const SetupPortalRequest &request = SetupPortalRequest{}) override;
-    SetupPortalInfo setupPortalInfo() const override;
+    bool startBleSetup(const BleSetupRequest &request = BleSetupRequest{}) override;
     void cancelSetup() override;
     bool reconnect() override;
     bool forget() override;

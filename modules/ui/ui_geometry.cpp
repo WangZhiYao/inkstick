@@ -7,7 +7,7 @@
 // Single source of truth for all tap targets and for the 2bpp layout
 // transforms shared by the renderer and hit-testing.
 //
-// Row hit boxes are derived from the pre-rendered frames (art-mockups/light-day/
+// Row hit boxes are derived from the pre-rendered frames (tools/art/
 // render_ui.py and render_lightday.py):
 //   MENU      landscape visual rows y=180..276 / 284..380 (h=96, step 104)
 //             portrait  visual rows y=210..296 / 314..400 (h=86, step 104)
@@ -209,11 +209,12 @@ WifiButtonAction wifiButtonAction(WifiPhase phase, int slot)
         if (slot == 1) return WifiButtonAction::StartSetup;
         if (slot == 2) return WifiButtonAction::Forget;
         return WifiButtonAction::None;
-    case WifiPhase::Setup:
     case WifiPhase::Connecting:
-    case WifiPhase::Failed:
-        // The portal is driving the page; AI cancels or retries via the error
-        // page, so no in-page buttons are active.
+    case WifiPhase::BleSetup:
+    case WifiPhase::BleConnecting:
+    case WifiPhase::BleFailed:
+        // Auto-connect in progress or the BLE pairing page is up: AI cancels
+        // or backs out, so no in-page buttons are active.
         return WifiButtonAction::None;
     }
     return WifiButtonAction::None;
@@ -269,7 +270,7 @@ Hit hitTest(Screen screen, Layout layout, WifiPhase phase, int logical_x, int lo
     }
     case Screen::LightDay:
     case Screen::Dashboard:
-    case Screen::TimeSetup:
+    case Screen::TimeInfo:
     case Screen::Device:
     case Screen::Sleeping:
     case Screen::PoweredOff:

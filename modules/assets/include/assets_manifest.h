@@ -2,7 +2,7 @@
 
 // Named frame layout for the two RLE blobs packed into the assets partition
 // image (build/assets.bin, see assets_image.h). This mirrors the NAMES order in
-// art-mockups/light-day/pack_ui.py and pack_frames.py; keep all frame index
+// tools/art/pack_ui.py and pack_frames.py; keep all frame index
 // arithmetic here so assets.cpp and host tests share one source of truth.
 //
 // ui.rle (52 frames):

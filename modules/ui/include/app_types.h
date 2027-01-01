@@ -16,7 +16,7 @@ enum class Screen {
     LightDay,
     Dashboard,
     Settings,
-    TimeSetup,
+    TimeInfo,
     Wifi,
     Device,
     About,
@@ -69,14 +69,6 @@ struct SensorSnapshot {
     Orientation orientation = Orientation::Unknown;
 };
 
-struct TimeSetupView {
-    bool active = false;
-    bool saved = false;
-    bool timed_out = false;
-    std::string error;
-    std::string ap_ssid;
-};
-
 // Complete description of one frame. The renderer is a pure function of this
 // view (plus the assets-partition frames), which keeps dynamic pages and status strips
 // testable on the host.
@@ -97,7 +89,6 @@ struct AppView {
     ClockSnapshot clock;
     TimeConfig time;
     int dashboard_refresh_key = 0;
-    TimeSetupView time_setup;
 };
 
 inline const char *screenName(Screen screen)
@@ -107,7 +98,7 @@ inline const char *screenName(Screen screen)
     case Screen::LightDay: return "A LIGHT-DAY OF FACTS";
     case Screen::Dashboard: return "DASHBOARD";
     case Screen::Settings: return "SETTINGS";
-    case Screen::TimeSetup: return "TIME SETUP";
+    case Screen::TimeInfo: return "TIME";
     case Screen::PowerMenu: return "POWER";
     case Screen::Wifi: return "WIFI";
     case Screen::Device: return "DEVICE";

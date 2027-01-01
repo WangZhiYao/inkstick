@@ -14,3 +14,7 @@ CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
 # SNTP: two servers (pool.ntp.org, ntp.aliyun.com) for time sync
 CONFIG_LWIP_SNTP_MAX_SERVERS=2
+
+# BLE provisioning (NimBLE; network_provisioning Security2)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y

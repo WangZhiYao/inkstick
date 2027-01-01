@@ -5,8 +5,8 @@
 
 // Deep rendering module: turns an AppView into a refreshed e-paper frame.
 // It owns static asset composition, dynamic pages (MENU status strip, DEVICE,
-// WIFI/QR), 2bpp layout rotation and refresh selection. Callers only pass a
-// view and get success/failure back.
+// WIFI list + BLE pairing, read-only TIME info), 2bpp layout rotation and
+// refresh selection. Callers only pass a view and get success/failure back.
 class UiRenderer {
 public:
     explicit UiRenderer(UiDisplay &display);
@@ -24,8 +24,8 @@ private:
     bool renderSettings(const AppView &view, int logical_width, int logical_height, bool portrait);
     bool renderDashboard(const AppView &view, int logical_width, int logical_height,
                          bool portrait);
-    bool renderTimeSetup(const AppView &view, int logical_width, int logical_height,
-                         bool portrait);
+    bool renderTimeInfo(const AppView &view, int logical_width, int logical_height,
+                        bool portrait);
     bool renderWifi(const AppView &view, int logical_width, int logical_height, bool portrait);
     bool renderDevice(const AppView &view, int logical_width, int logical_height, bool portrait);
     bool renderAbout(const AppView &view, int logical_width, int logical_height, bool portrait);

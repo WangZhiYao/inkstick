@@ -1,7 +1,7 @@
-// Host tests for UiRenderer against a fake UiDisplay, real Canvas/font, real
-// RLE blobs and the real qrcode encoder. Covers every screen and layout,
-// refresh-mode selection, rotation into the panel buffer, exact dynamic text
-// (MENU status strip, DEVICE rows, WIFI phase/SSID/IP/URL rules, QR placement),
+// Host tests for UiRenderer against a fake UiDisplay, real Canvas/font and
+// real RLE blobs. Covers every screen and layout, refresh-mode selection,
+// rotation into the panel buffer, exact dynamic text (MENU status strip, DEVICE
+// rows, WIFI list rules, BLE PIN pairing page, read-only TIME info page),
 // button drawing shared with wifiButtonRect(), and failure propagation.
 
 #include <algorithm>
@@ -40,9 +40,6 @@ constexpr int kPortW = 480;
 constexpr int kPortH = 800;
 constexpr int kWifiButtonInsetX = 16;
 constexpr int kWifiButtonTextScale = 2;
-constexpr int kQrQuietZone = 10;  // 2 modules * scale 5
-constexpr int kQrMinSide = 105;   // (21 + 4) * 5
-constexpr int kQrMaxSide = 185;   // (33 + 4) * 5
 
 struct RefCanvas {
     std::vector<uint8_t> bytes;
@@ -535,8 +532,9 @@ std::string expectedMenuLine(const AppView &view)
     switch (view.wifi.phase) {
     case WifiPhase::Connected: wifi = "WIFI OK"; break;
     case WifiPhase::Connecting: wifi = "WIFI ..."; break;
-    case WifiPhase::Setup: wifi = "WIFI SETUP"; break;
-    case WifiPhase::Failed: wifi = "WIFI FAIL"; break;
+    case WifiPhase::BleSetup:
+    case WifiPhase::BleConnecting:
+    case WifiPhase::BleFailed: wifi = "WIFI SETUP"; break;
     case WifiPhase::Offline:
     case WifiPhase::NotConfigured: wifi = "WIFI --"; break;
     }
@@ -593,8 +591,9 @@ void testMenuStatusGolden()
         {"portrait unconfigured invalid clock", true, 1, false, 0, WifiPhase::NotConfigured,
          false, 23, 42},
         {"land connecting", false, 0, true, 0, WifiPhase::Connecting, true, 0, 5},
-        {"portrait setup", true, 1, true, 100, WifiPhase::Setup, true, 12, 30},
-        {"land failed", false, 0, true, 55, WifiPhase::Failed, true, 9, 7},
+        {"portrait ble setup", true, 1, true, 100, WifiPhase::BleSetup, true, 12, 30},
+        {"land ble connecting", false, 0, true, 55, WifiPhase::BleConnecting, true, 9, 7},
+        {"portrait ble failed", true, 1, true, 77, WifiPhase::BleFailed, true, 21, 15},
         {"portrait offline", true, 0, true, 1, WifiPhase::Offline, true, 18, 0},
         {"land off", false, 1, false, 0, WifiPhase::Offline, false, 0, 0},
     };
@@ -639,7 +638,6 @@ void testMenuStatusGolden()
 struct WifiListCase {
     const char *name;
     WifiPhase phase;
-    bool ap_active;
     const char *status;
     const char *hint;
     bool show_ssid;
@@ -648,15 +646,13 @@ struct WifiListCase {
 };
 
 const WifiListCase kWifiListCases[] = {
-    {"not configured", WifiPhase::NotConfigured, false, "NOT CONFIGURED", "AI: BACK", false,
+    {"not configured", WifiPhase::NotConfigured, "NOT CONFIGURED", "AI: BACK", false,
      false, {"SET UP WIFI", nullptr, nullptr}},
-    {"connecting boot", WifiPhase::Connecting, false, "CONNECTING...", "AI: BACK", true,
-     false, {nullptr, nullptr, nullptr}},
-    {"connecting portal", WifiPhase::Connecting, true, "CONNECTING...", "AI: CANCEL", true,
-     false, {nullptr, nullptr, nullptr}},
-    {"connected", WifiPhase::Connected, false, "CONNECTED", "AI: BACK", true, true,
+    {"connecting", WifiPhase::Connecting, "CONNECTING...", "AI: BACK", true, false,
+     {nullptr, nullptr, nullptr}},
+    {"connected", WifiPhase::Connected, "CONNECTED", "AI: BACK", true, true,
      {"RECONNECT", "FORGET WIFI", nullptr}},
-    {"offline", WifiPhase::Offline, false, "NOT CONNECTED", "AI: BACK", true, false,
+    {"offline", WifiPhase::Offline, "NOT CONNECTED", "AI: BACK", true, false,
      {"RECONNECT", "SET UP WIFI", "FORGET WIFI"}},
 };
 
@@ -685,10 +681,11 @@ void testWifiListPhases()
             view.screen = Screen::Wifi;
             view.wifi = WifiInfo{};
             view.wifi.phase = test_case.phase;
-            view.wifi.ap_active = test_case.ap_active;
             view.wifi.ssid = "HOME";
             view.wifi.ip = "192.168.1.42";
-            view.wifi.ap_ssid = "INKSTICK-AP";
+            // BLE-only fields must never leak into the list pages.
+            view.wifi.ble_name = "INKSTICK-99151C";
+            view.wifi.pin = "123456";
             view.wifi.error.clear();  // error rows are tested separately
             display.reset();
             CHECK(renderView(display, view));
@@ -749,242 +746,180 @@ void testWifiListPhases()
     }
 }
 
-void checkQrPlacement(const FakeUiDisplay &display, bool portrait, const char *context)
+void expectButtonNotFilled(const FakeUiDisplay &display, bool portrait, const Rect &rect,
+                           const char *context)
 {
     const int width = portrait ? kPortW : kLandW;
     const int height = portrait ? kPortH : kLandH;
-    const int qr_x = portrait ? 140 : 56;
-    const int qr_y = portrait ? 150 : 136;
-    const int scan_x0 = portrait ? 140 : 56;
-    const int scan_x1 = portrait ? 440 : 299;
-    const int scan_y0 = portrait ? 150 : 136;
-    const int scan_y1 = portrait ? 370 : 350;
-
-    int min_x = width;
-    int min_y = height;
-    int max_x = -1;
-    int max_y = -1;
-    for (int y = scan_y0; y < scan_y1; ++y) {
-        for (int x = scan_x0; x < scan_x1; ++x) {
-            if (pixelAt(display.logical_.data(), width, height, x, y) == 0U) {
-                min_x = std::min(min_x, x);
-                min_y = std::min(min_y, y);
-                max_x = std::max(max_x, x);
-                max_y = std::max(max_y, y);
-            }
-        }
-    }
-    if (max_x < 0) {
-        std::fprintf(stderr, "FAIL: %s: no QR modules found\n", context);
-        ++g_failures;
-        return;
-    }
-    const int side_x = max_x - min_x + 1;
-    const int side_y = max_y - min_y + 1;
-    const bool offsets_ok = min_x == qr_x + kQrQuietZone && min_y == qr_y + kQrQuietZone;
-    const bool square = side_x == side_y;
-    const bool size_ok = side_x >= kQrMinSide && side_x <= kQrMaxSide && (side_x % 5) == 0;
-    if (!offsets_ok || !square || !size_ok) {
-        std::fprintf(stderr,
-                     "FAIL: %s: QR bounds min=(%d,%d) size=(%d,%d), want min=(%d,%d) "
-                     "square side in [%d,%d] multiple of 5\n",
-                     context, min_x, min_y, side_x, side_y, qr_x + kQrQuietZone,
-                     qr_y + kQrQuietZone, kQrMinSide, kQrMaxSide);
-        ++g_failures;
-    }
-    // Quiet zone (2 modules) around the modules must be white.
-    if (blackFraction(display.logical_.data(), width, height, qr_x, qr_y,
-                      qr_x + kQrQuietZone, max_y + 1) > 0.0 ||
-        blackFraction(display.logical_.data(), width, height, qr_x, qr_y, max_x + 1,
-                      qr_y + kQrQuietZone) > 0.0) {
-        std::fprintf(stderr, "FAIL: %s: QR quiet zone is not blank\n", context);
-        ++g_failures;
-    }
-    // A QR code is a balanced black/white mix, not an empty or solid block.
-    const double black =
-        blackFraction(display.logical_.data(), width, height, min_x, min_y, max_x + 1,
-                      max_y + 1);
-    if (black < 0.15 || black > 0.65) {
-        std::fprintf(stderr, "FAIL: %s: unexpected QR density %.2f\n", context, black);
+    if (blackFraction(display.logical_.data(), width, height, rect.x, rect.y,
+                      rect.x + rect.w, rect.y + rect.h) > 0.5) {
+        std::fprintf(stderr, "FAIL: %s: unexpected filled button at (%d,%d)\n", context,
+                     rect.x, rect.y);
         ++g_failures;
     }
 }
 
-void expectSetupPage(const FakeUiDisplay &display, const AppView &view, bool portrait,
-                     const char *context)
+void checkBleChrome(const FakeUiDisplay &display, bool portrait, const char *context)
 {
-    const bool p = portrait;
-    const int margin = p ? 40 : 56;
-    const int step_x = p ? 40 : 300;
-    const int step1_y = p ? 380 : 150;
-    const int step2_y = p ? 418 : 190;
-    const int step3_y = p ? 456 : 230;
-    const int password_y = p ? 512 : 292;
-    const std::string ap_ssid =
-        view.wifi.ap_ssid.empty() ? std::string("INKSTICK-SETUP") : view.wifi.ap_ssid;
-
-    checkWifiChrome(display, p, "AI: CANCEL", context);
-    expectText(display, p, margin, p ? 110 : 104, "WIFI SETUP", 3, GrayLevel::Black,
+    const int margin = portrait ? 40 : 56;
+    expectText(display, portrait, margin, portrait ? 40 : 38, "WIFI", 4, GrayLevel::Black,
                context);
-    checkQrPlacement(display, p, context);
-    expectText(display, p, step_x, step1_y, ("1  JOIN  " + ap_ssid).c_str(), 2,
+    expectHLine(display, portrait, margin, portrait ? 440 : 744, portrait ? 98 : 96, context);
+    expectText(display, portrait, margin, portrait ? 112 : 110, "BLE PAIRING", 3,
                GrayLevel::Black, context);
-    expectText(display, p, step_x, step2_y,
-               (std::string("2  OPEN  ") + kWifiSetupHost).c_str(), 2, GrayLevel::Black,
-               context);
-    expectText(display, p, step_x, step3_y, "3  PICK YOUR NETWORK", 2, GrayLevel::Black,
-               context);
-    expectText(display, p, step_x, password_y,
-               (std::string("PASSWORD  ") + kWifiSetupPassword).c_str(), 2,
+    expectText(display, portrait, margin, portrait ? 160 : 148, "INKSTICK-99151C", 2,
+               GrayLevel::Black, context);
+    expectText(display, portrait, margin, portrait ? 208 : 180, "PIN", 2,
                GrayLevel::DarkGray, context);
-    // Setup has no tappable buttons; even slot 0 (overlapping the QR in
-    // landscape) must not be filled like an action button.
+    expectText(display, portrait, margin, portrait ? 240 : 206, "123456", 8,
+               GrayLevel::Black, context);
+    expectText(display, portrait, margin, portrait ? 690 : 428, "AI: CANCEL", 2,
+               GrayLevel::Black, context);
+    expectText(display, portrait, margin, portrait ? 742 : 456, "INKSTICK / WIFI", 1,
+               GrayLevel::DarkGray, context);
+}
+
+void expectNoButtons(const FakeUiDisplay &display, bool portrait, const char *context)
+{
     for (int slot = 0; slot < 3; ++slot) {
-        const Rect rect = expectedButtonRect(p, slot);
-        const int width = p ? kPortW : kLandW;
-        const int height = p ? kPortH : kLandH;
-        if (blackFraction(display.logical_.data(), width, height, rect.x, rect.y,
-                          rect.x + rect.w, rect.y + rect.h) > 0.5) {
-            std::fprintf(stderr, "FAIL: %s: Setup drew a filled button at slot %d\n",
-                         context, slot);
-            ++g_failures;
-        }
+        expectButtonNotFilled(display, portrait, expectedButtonRect(portrait, slot),
+                              context);
     }
 }
 
-void expectFailedPage(const FakeUiDisplay &display, const AppView &view, bool portrait,
-                      const char *context)
+void testWifiBlePinPages()
 {
-    const bool p = portrait;
-    const int margin = p ? 40 : 56;
-    const int status_y = p ? 118 : 116;
-    const int body_y = p ? 300 : 260;
-    const std::string error = view.wifi.error;
-    const bool generic = error.empty() || error == kWifiErrorConnect;
-    const char *status = generic ? kWifiErrorConnect : error.c_str();
-    const std::string retry = std::string("OPEN  ") + kWifiSetupHost;
-
-    checkWifiChrome(display, p, "AI: CANCEL", context);
-    expectText(display, p, margin, status_y, status, 2, GrayLevel::DarkGray, context);
-    int y = body_y;
-    if (generic) {
-        expectText(display, p, margin, y, "CHECK PASSWORD", 2, GrayLevel::Black, context);
-        y += 40;
-    }
-    if (p) {
-        expectText(display, true, margin, y, retry.c_str(), 2, GrayLevel::Black, context);
-        expectText(display, true, margin, y + 40, "TO RETRY", 2, GrayLevel::Black, context);
-    } else {
-        expectText(display, false, margin, y, (retry + " TO RETRY").c_str(), 2,
-                   GrayLevel::Black, context);
-    }
-    // Failed hides SSID/IP and never draws action buttons.
-    for (int slot = 0; slot < 3; ++slot) {
-        const Rect rect = expectedButtonRect(p, slot);
-        const int width = p ? kPortW : kLandW;
-        const int height = p ? kPortH : kLandH;
-        if (blackFraction(display.logical_.data(), width, height, rect.x, rect.y,
-                          rect.x + rect.w, rect.y + rect.h) > 0.5) {
-            std::fprintf(stderr, "FAIL: %s: Failed drew a filled button at slot %d\n",
-                         context, slot);
-            ++g_failures;
-        }
-    }
-}
-
-void testWifiSetupAndFailedPages()
-{
-    const char *errors[] = {kWifiErrorPassword, kWifiErrorSsid, kWifiErrorSave,
-                            kWifiErrorBusy, kWifiErrorSetup};
     FakeUiDisplay display;
+    const WifiPhase ble_phases[] = {WifiPhase::BleSetup, WifiPhase::BleConnecting,
+                                    WifiPhase::BleFailed};
     for (int portrait = 0; portrait < 2; ++portrait) {
         const bool p = portrait != 0;
-        char context[96];
-
-        // Setup with a real-looking SoftAP SSID; STA ssid/ip/error are ignored.
-        AppView setup = baseView(p ? Layout::PortraitCCW : Layout::Landscape);
-        setup.screen = Screen::Wifi;
-        setup.wifi = WifiInfo{};
-        setup.wifi.phase = WifiPhase::Setup;
-        setup.wifi.ap_active = true;
-        setup.wifi.ap_ssid = "INKSTICK-99151C";
-        setup.wifi.ssid = "STA-TARGET";
-        setup.wifi.ip = "10.0.0.2";
-        setup.wifi.error = "IGNORED";
-        display.reset();
-        CHECK(renderView(display, setup));
-        CHECK_EQ(display.last_gray4, false);
-        std::snprintf(context, sizeof(context), "wifi setup portrait=%d", portrait);
-        expectSetupPage(display, setup, p, context);
-
-        // Fallback SSID: empty ap_ssid must render exactly like "INKSTICK-SETUP".
-        AppView fallback = setup;
-        fallback.wifi.ap_ssid.clear();
-        display.reset();
-        CHECK(renderView(display, fallback));
-        expectSetupPage(display, fallback, p, "setup fallback");
-        const std::vector<uint8_t> fallback_frame = captureLogical(display);
-        AppView explicit_fallback = setup;
-        explicit_fallback.wifi.ap_ssid = "INKSTICK-SETUP";
-        CHECK(renderView(display, explicit_fallback));
-        expectSameFrame(fallback_frame, captureLogical(display),
-                        "setup empty ap_ssid == INKSTICK-SETUP");
-
-        // A different SoftAP SSID changes the QR and the JOIN line.
-        AppView other_ap = setup;
-        other_ap.wifi.ap_ssid = "INKSTICK-AAAAAA";
-        display.reset();
-        CHECK(renderView(display, other_ap));
-        expectDifferentFrame(captureLogical(display), fallback_frame,
-                             "setup different ap_ssid changes frame");
-
-        // Failed: generic (empty / kWifiErrorConnect) and specific errors.
-        AppView failed = baseView(p ? Layout::PortraitCCW : Layout::Landscape);
-        failed.screen = Screen::Wifi;
-        failed.wifi = WifiInfo{};
-        failed.wifi.phase = WifiPhase::Failed;
-        failed.wifi.ap_active = true;
-        failed.wifi.error = "";
-        failed.wifi.ssid = "SHOULD-BE-HIDDEN";
-        failed.wifi.ip = "10.0.0.9";
-        display.reset();
-        CHECK(renderView(display, failed));
-        std::snprintf(context, sizeof(context), "wifi failed empty portrait=%d", portrait);
-        expectFailedPage(display, failed, p, context);
-        const std::vector<uint8_t> failed_empty = captureLogical(display);
-
-        failed.wifi.error = kWifiErrorConnect;
-        CHECK(renderView(display, failed));
-        expectSameFrame(failed_empty, captureLogical(display),
-                        "failed empty == COULD NOT CONNECT");
-
-        for (const char *error : errors) {
-            failed.wifi.error = error;
-            CHECK(renderView(display, failed));
-            std::snprintf(context, sizeof(context), "wifi failed %s portrait=%d", error,
-                          portrait);
-            expectFailedPage(display, failed, p, context);
-            expectDifferentFrame(failed_empty, captureLogical(display),
-                                 "failed specific error differs from generic");
+        const int margin = p ? 40 : 56;
+        const int status_y = p ? 360 : 300;
+        const int step = p ? 36 : 32;
+        const Layout layout = p ? Layout::PortraitCCW : Layout::Landscape;
+        for (WifiPhase phase : ble_phases) {
+            AppView view = baseView(layout);
+            view.screen = Screen::Wifi;
+            view.wifi = WifiInfo{};
+            view.wifi.phase = phase;
+            view.wifi.ble_name = "INKSTICK-99151C";
+            view.wifi.pin = "123456";
+            view.wifi.ssid = phase == WifiPhase::BleConnecting ? "HOME" : "";
+            view.wifi.error = "IGNORED";  // BLE page copy is fixed
+            display.reset();
+            CHECK(renderView(display, view));
+            CHECK_EQ(display.refresh_calls, 1);
+            CHECK_EQ(display.last_gray4, false);
+            char context[96];
+            std::snprintf(context, sizeof(context), "ble %s portrait=%d",
+                          wifi_phase_name(phase), portrait);
+            checkBleChrome(display, p, context);
+            switch (phase) {
+            case WifiPhase::BleSetup:
+                expectText(display, p, margin, status_y, "WAITING FOR PHONE", 2,
+                           GrayLevel::DarkGray, context);
+                expectText(display, p, margin, status_y + step, "ADD DEVICE IN INKPOST", 2,
+                           GrayLevel::Black, context);
+                break;
+            case WifiPhase::BleConnecting:
+                if (p) {
+                    expectText(display, true, margin, status_y, "CONNECTING TO", 2,
+                               GrayLevel::DarkGray, context);
+                    expectText(display, true, margin, status_y + step, "HOME", 2,
+                               GrayLevel::Black, context);
+                } else {
+                    expectText(display, false, margin, status_y, "CONNECTING TO HOME", 2,
+                               GrayLevel::DarkGray, context);
+                }
+                break;
+            case WifiPhase::BleFailed:
+                expectText(display, p, margin, status_y, "COULD NOT CONNECT", 2,
+                           GrayLevel::DarkGray, context);
+                expectText(display, p, margin, status_y + step, "CHECK PASSWORD", 2,
+                           GrayLevel::Black, context);
+                expectText(display, p, margin, status_y + 2 * step, "RETRY IN INKPOST", 2,
+                           GrayLevel::Black, context);
+                break;
+            default:
+                break;
+            }
+            // No tappable action buttons are drawn on the pairing page (status
+            // text may overlap the slot strip, so only reject a filled button).
+            expectNoButtons(display, p, context);
         }
 
-        // Failed hides SSID/IP and ignores SSID/IP/ap_ssid/ap_active:
-        AppView failed_hidden = failed;
-        failed_hidden.wifi.error = kWifiErrorPassword;
-        failed_hidden.wifi.ssid.clear();
-        failed_hidden.wifi.ip.clear();
-        failed_hidden.wifi.ap_ssid.clear();
-        failed_hidden.wifi.ap_active = false;
-        CHECK(renderView(display, failed_hidden));
-        const std::vector<uint8_t> hidden_frame = captureLogical(display);
-        failed.wifi.error = kWifiErrorPassword;
-        failed.wifi.ssid = "SHOULD-BE-HIDDEN";
-        failed.wifi.ip = "10.0.0.9";
-        failed.wifi.ap_ssid = "INKSTICK-AP";
-        failed.wifi.ap_active = true;
-        CHECK(renderView(display, failed));
-        expectSameFrame(hidden_frame, captureLogical(display),
-                        "failed hides ssid/ip/ap_ssid/ap_active");
+        // Empty ble_name falls back to the safe "INKSTICK-" placeholder; leading
+        // zeros in the PIN are drawn and all six digits are visible at scale 8.
+        {
+            AppView view = baseView(layout);
+            view.screen = Screen::Wifi;
+            view.wifi = WifiInfo{};
+            view.wifi.phase = WifiPhase::BleSetup;
+            view.wifi.ble_name.clear();
+            view.wifi.pin = "000007";
+            display.reset();
+            CHECK(renderView(display, view));
+            expectText(display, p, margin, p ? 160 : 148, "INKSTICK-", 2, GrayLevel::Black,
+                       "ble fallback name");
+            expectText(display, p, margin, p ? 240 : 206, "000007", 8, GrayLevel::Black,
+                       "ble pin leading zeros");
+            expectNoButtons(display, p, "ble placeholder buttons");
+            const std::vector<uint8_t> fallback_frame = captureLogical(display);
+
+            view.wifi.ble_name = "INKSTICK-";
+            display.reset();
+            CHECK(renderView(display, view));
+            expectSameFrame(fallback_frame, captureLogical(display),
+                            "ble empty ble_name == INKSTICK-");
+
+            view.wifi.pin = "123456";
+            display.reset();
+            CHECK(renderView(display, view));
+            expectDifferentFrame(fallback_frame, captureLogical(display),
+                                 "ble pin changes frame");
+        }
+
+        // Empty PIN degrades to placeholder dashes instead of collapsing the
+        // layout; the PIN row stays inside the frame.
+        {
+            AppView view = baseView(layout);
+            view.screen = Screen::Wifi;
+            view.wifi = WifiInfo{};
+            view.wifi.phase = WifiPhase::BleFailed;
+            view.wifi.ble_name = "INKSTICK-99151C";
+            view.wifi.pin.clear();
+            display.reset();
+            CHECK(renderView(display, view));
+            expectText(display, p, margin, p ? 240 : 206, "------", 8, GrayLevel::Black,
+                       "ble empty pin placeholder");
+        }
+    }
+
+    // A 32-byte SSID fits the portrait target line and the landscape one-liner.
+    {
+        const std::string ssid32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        for (int portrait = 0; portrait < 2; ++portrait) {
+            const bool p = portrait != 0;
+            AppView view = baseView(p ? Layout::PortraitCCW : Layout::Landscape);
+            view.screen = Screen::Wifi;
+            view.wifi = WifiInfo{};
+            view.wifi.phase = WifiPhase::BleConnecting;
+            view.wifi.ble_name = "INKSTICK-99151C";
+            view.wifi.pin = "123456";
+            view.wifi.ssid = ssid32;
+            display.reset();
+            CHECK(renderView(display, view));
+            if (p) {
+                expectText(display, true, 40, 396, ssid32.c_str(), 2, GrayLevel::Black,
+                           "ble long ssid portrait");
+                // 32 chars * 12 px = 384 px, x=40..424 stays inside the margin 440.
+                CHECK(40 + static_cast<int>(ssid32.size()) * 12 <= 440);
+            } else {
+                expectText(display, false, 56, 300, ("CONNECTING TO " + ssid32).c_str(), 2,
+                           GrayLevel::DarkGray, "ble long ssid landscape");
+            }
+        }
     }
 }
 
@@ -1001,8 +936,8 @@ void testWifiVisibilityRules()
             return captureLogical(display);
         };
 
-        // NotConfigured ignores ssid/ip/ap_ssid, but shows a non-empty error
-        // (e.g. SETUP FAILED).
+        // NotConfigured ignores ssid/ip/ble_name/pin, but shows a non-empty
+        // error (e.g. SETUP FAILED).
         {
             AppView a = baseView(layout);
             a.screen = Screen::Wifi;
@@ -1011,28 +946,13 @@ void testWifiVisibilityRules()
             const std::vector<uint8_t> base = render(a);
             a.wifi.ssid = "HOME";
             a.wifi.ip = "1.2.3.4";
-            a.wifi.ap_ssid = "INKSTICK-AP";
+            a.wifi.ble_name = "INKSTICK-AP";
+            a.wifi.pin = "123456";
             expectSameFrame(base, render(a), "not configured ignores hidden fields");
             a.wifi.error = kWifiErrorSetup;
             expectDifferentFrame(base, render(a), "not configured shows error");
         }
-        // Setup uses ap_ssid only.
-        {
-            AppView a = baseView(layout);
-            a.screen = Screen::Wifi;
-            a.wifi = WifiInfo{};
-            a.wifi.phase = WifiPhase::Setup;
-            a.wifi.ap_active = true;
-            a.wifi.ap_ssid = "INKSTICK-99151C";
-            const std::vector<uint8_t> with_fields = render(a);
-            a.wifi.ssid = "HOME";
-            a.wifi.ip = "1.2.3.4";
-            a.wifi.error = kWifiErrorSetup;
-            expectSameFrame(with_fields, render(a), "setup ignores ssid/ip/error");
-            a.wifi.ap_ssid = "INKSTICK-000001";
-            expectDifferentFrame(with_fields, render(a), "setup uses ap_ssid");
-        }
-        // Connecting: SSID and error shown, IP/ap_ssid ignored.
+        // Connecting: SSID and error shown, IP and BLE fields ignored.
         {
             AppView a = baseView(layout);
             a.screen = Screen::Wifi;
@@ -1040,7 +960,8 @@ void testWifiVisibilityRules()
             a.wifi.phase = WifiPhase::Connecting;
             a.wifi.ssid = "HOME";
             a.wifi.ip = "10.0.0.9";
-            a.wifi.ap_ssid = "INKSTICK-AP";
+            a.wifi.ble_name = "INKSTICK-AP";
+            a.wifi.pin = "123456";
             const std::vector<uint8_t> with_fields = render(a);
             a.wifi.ssid = "OTHER";
             expectDifferentFrame(with_fields, render(a), "connecting shows ssid");
@@ -1051,12 +972,14 @@ void testWifiVisibilityRules()
             a.wifi.ssid = "HOME";
             const std::vector<uint8_t> base = render(a);
             a.wifi.ip = "10.0.0.9";
-            a.wifi.ap_ssid = "INKSTICK-AP";
-            expectSameFrame(base, render(a), "connecting hides ip/ap_ssid");
+            a.wifi.ble_name = "INKSTICK-AP";
+            a.wifi.pin = "123456";
+            expectSameFrame(base, render(a), "connecting hides ip/ble fields");
             a.wifi.error = "ERR";
             expectDifferentFrame(base, render(a), "connecting shows error");
         }
-        // Connected: SSID+IP+error shown; ap_ssid ignored.
+        // Connected: SSID+IP+error shown; BLE fields (including a token-grace
+        // PIN) are not drawn on the list page.
         {
             AppView a = baseView(layout);
             a.screen = Screen::Wifi;
@@ -1065,8 +988,9 @@ void testWifiVisibilityRules()
             a.wifi.ssid = "HOME";
             a.wifi.ip = "192.168.1.42";
             const std::vector<uint8_t> base = render(a);
-            a.wifi.ap_ssid = "INKSTICK-AP";
-            expectSameFrame(base, render(a), "connected ignores ap_ssid");
+            a.wifi.ble_name = "INKSTICK-AP";
+            a.wifi.pin = "123456";
+            expectSameFrame(base, render(a), "connected ignores ble_name/token-grace pin");
             a.wifi.error = kWifiErrorForgetFailed;
             expectDifferentFrame(base, render(a), "connected shows error");
             a = baseView(layout);
@@ -1088,7 +1012,7 @@ void testWifiVisibilityRules()
             a.wifi.ip = "192.168.1.43";
             expectDifferentFrame(base3, render(a), "connected shows ip");
         }
-        // Offline: SSID and error shown, IP/ap_ssid ignored.
+        // Offline: SSID and error shown, IP/BLE fields ignored.
         {
             AppView a = baseView(layout);
             a.screen = Screen::Wifi;
@@ -1097,8 +1021,9 @@ void testWifiVisibilityRules()
             a.wifi.ssid = "HOME";
             const std::vector<uint8_t> base = render(a);
             a.wifi.ip = "10.0.0.9";
-            a.wifi.ap_ssid = "INKSTICK-AP";
-            expectSameFrame(base, render(a), "offline hides ip/ap_ssid");
+            a.wifi.ble_name = "INKSTICK-AP";
+            a.wifi.pin = "123456";
+            expectSameFrame(base, render(a), "offline hides ip/ble fields");
             a.wifi.error = "ERR";
             expectDifferentFrame(base, render(a), "offline shows error");
             a = baseView(layout);
@@ -1110,6 +1035,80 @@ void testWifiVisibilityRules()
             const std::vector<uint8_t> with_fields = render(a);
             a.wifi.ssid = "OTHER";
             expectDifferentFrame(with_fields, render(a), "offline shows ssid");
+        }
+        // BleSetup: PIN + BLE name only; ssid/ip/error ignored.
+        {
+            AppView a = baseView(layout);
+            a.screen = Screen::Wifi;
+            a.wifi = WifiInfo{};
+            a.wifi.phase = WifiPhase::BleSetup;
+            a.wifi.ble_name = "INKSTICK-99151C";
+            a.wifi.pin = "123456";
+            const std::vector<uint8_t> base = render(a);
+            a.wifi.ssid = "HOME";
+            a.wifi.ip = "1.2.3.4";
+            a.wifi.error = "ERR";
+            expectSameFrame(base, render(a), "ble setup ignores ssid/ip/error");
+            a.wifi.pin = "654321";
+            expectDifferentFrame(base, render(a), "ble setup shows pin");
+            a = baseView(layout);
+            a.screen = Screen::Wifi;
+            a.wifi = WifiInfo{};
+            a.wifi.phase = WifiPhase::BleSetup;
+            a.wifi.ble_name = "INKSTICK-99151C";
+            a.wifi.pin = "123456";
+            const std::vector<uint8_t> base2 = render(a);
+            a.wifi.ble_name = "INKSTICK-000001";
+            expectDifferentFrame(base2, render(a), "ble setup shows ble_name");
+        }
+        // BleConnecting: the attempted SSID is shown; ip/error ignored.
+        {
+            AppView a = baseView(layout);
+            a.screen = Screen::Wifi;
+            a.wifi = WifiInfo{};
+            a.wifi.phase = WifiPhase::BleConnecting;
+            a.wifi.ble_name = "INKSTICK-99151C";
+            a.wifi.pin = "123456";
+            a.wifi.ssid = "HOME";
+            const std::vector<uint8_t> base = render(a);
+            a.wifi.ssid = "OTHER";
+            expectDifferentFrame(base, render(a), "ble connecting shows ssid");
+            a = baseView(layout);
+            a.screen = Screen::Wifi;
+            a.wifi = WifiInfo{};
+            a.wifi.phase = WifiPhase::BleConnecting;
+            a.wifi.ble_name = "INKSTICK-99151C";
+            a.wifi.pin = "123456";
+            a.wifi.ssid = "HOME";
+            const std::vector<uint8_t> base2 = render(a);
+            a.wifi.ip = "1.2.3.4";
+            a.wifi.error = "ERR";
+            expectSameFrame(base2, render(a), "ble connecting ignores ip/error");
+        }
+        // BleFailed: fixed copy; ssid/ip/error ignored, PIN/BLE name shown.
+        {
+            AppView a = baseView(layout);
+            a.screen = Screen::Wifi;
+            a.wifi = WifiInfo{};
+            a.wifi.phase = WifiPhase::BleFailed;
+            a.wifi.ble_name = "INKSTICK-99151C";
+            a.wifi.pin = "123456";
+            const std::vector<uint8_t> base = render(a);
+            a.wifi.ssid = "HOME";
+            a.wifi.ip = "1.2.3.4";
+            a.wifi.error = "ERR";
+            expectSameFrame(base, render(a), "ble failed ignores ssid/ip/error");
+            a.wifi.ble_name = "INKSTICK-000001";
+            expectDifferentFrame(base, render(a), "ble failed shows ble_name");
+            a = baseView(layout);
+            a.screen = Screen::Wifi;
+            a.wifi = WifiInfo{};
+            a.wifi.phase = WifiPhase::BleFailed;
+            a.wifi.ble_name = "INKSTICK-99151C";
+            a.wifi.pin = "123456";
+            const std::vector<uint8_t> base2 = render(a);
+            a.wifi.pin = "654321";
+            expectDifferentFrame(base2, render(a), "ble failed shows pin");
         }
     }
 }
@@ -1306,8 +1305,9 @@ void testDevicePage()
         {WifiPhase::NotConfigured, "NOT CONFIGURED"},
         {WifiPhase::Connecting, "CONNECTING"},
         {WifiPhase::Connected, "CONNECTED"},
-        {WifiPhase::Setup, "SETUP"},
-        {WifiPhase::Failed, "FAILED"},
+        {WifiPhase::BleSetup, "SETUP"},
+        {WifiPhase::BleConnecting, "SETUP"},
+        {WifiPhase::BleFailed, "SETUP"},
         {WifiPhase::Offline, "OFFLINE"},
     };
     for (const WifiRowCase &row : wifi_rows) {
@@ -1555,49 +1555,94 @@ void testDashboardPage()
     expectTimeGolden(display, invalid_port, true, "time port invalid/N/A");
 }
 
-void testTimeSetupPage()
+void testTimeInfoPage()
 {
     FakeUiDisplay display;
-    AppView land = baseView(Layout::Landscape);
-    land.screen = Screen::TimeSetup;
-    land.time_setup.active = true;
-    land.time_setup.ap_ssid = "INKSTICK-99151C";
-    display.reset();
-    CHECK(renderView(display, land));
-    CHECK_EQ(display.last_gray4, false);
-    expectText(display, false, 56, 38, "TIME", 4, GrayLevel::Black, "time setup title");
-    expectText(display, false, 56, 104, "TIME SETUP", 3, GrayLevel::Black,
-               "time setup heading");
-    expectText(display, false, 300, 150, "1  JOIN  INKSTICK-99151C", 2, GrayLevel::Black,
-               "time setup join");
-    expectText(display, false, 300, 190, "2  OPEN  192.168.4.1", 2, GrayLevel::Black,
-               "time setup open");
-    expectText(display, false, 300, 230, "3  SET TIME", 2, GrayLevel::Black,
-               "time setup step 3");
-    expectText(display, false, 56, 428, "AI: CANCEL", 2, GrayLevel::Black,
-               "time setup cancel");
-    // QR lives inside the same quiet-zone rectangle as WIFI SETUP.
-    CHECK(blackFraction(display.logical_.data(), 800, 480, 56, 136, 240, 320) > 0.05);
-    CHECK(whiteFraction(display.logical_.data(), 800, 480, 56, 136, 240, 320) > 0.2);
+    for (int portrait = 0; portrait < 2; ++portrait) {
+        const bool p = portrait != 0;
+        const int margin = p ? 40 : 56;
+        const int row_y = p ? 128 : 116;
+        const int row_step = p ? 74 : 54;
+        const int value_offset = p ? 18 : 16;
+        const Layout layout = p ? Layout::PortraitCCW : Layout::Landscape;
 
-    // Different AP SSID changes the QR and JOIN line.
-    const std::vector<uint8_t> first = captureLogical(display);
-    land.time_setup.ap_ssid = "INKSTICK-ABCDEF";
-    CHECK(renderView(display, land));
-    expectDifferentFrame(first, captureLogical(display), "time setup SSID changes frame");
+        AppView view = baseView(layout);
+        view.screen = Screen::TimeInfo;
+        view.time.utc_offset_minutes = 480;
+        view.time.ntp_server1 = "pool.ntp.org";
+        view.time.ntp_server2 = "ntp.aliyun.com";
+        view.time.refresh_minutes = 5;
+        display.reset();
+        CHECK(renderView(display, view));
+        CHECK_EQ(display.refresh_calls, 1);
+        CHECK_EQ(display.last_gray4, false);
+        char context[96];
+        std::snprintf(context, sizeof(context), "time info portrait=%d", portrait);
+        expectText(display, p, margin, p ? 40 : 38, "TIME", 4, GrayLevel::Black, context);
+        expectHLine(display, p, margin, p ? 440 : 744, p ? 98 : 96, context);
+        const char *labels[4] = {"TIMEZONE", "NTP SERVER 1", "NTP SERVER 2", "REFRESH"};
+        const char *values[4] = {"UTC+08:00", "pool.ntp.org", "ntp.aliyun.com", "5 MIN"};
+        for (int i = 0; i < 4; ++i) {
+            const int y = row_y + i * row_step;
+            expectText(display, p, margin, y, labels[i], 1, GrayLevel::DarkGray, context);
+            expectText(display, p, margin, y + value_offset, values[i], 2,
+                       GrayLevel::Black, context);
+        }
+        expectText(display, p, margin, p ? 470 : 366, "SET TIME IN INKPOST", 2,
+                   GrayLevel::Black, context);
+        expectText(display, p, margin, p ? 690 : 428, "AI: BACK", 2, GrayLevel::Black,
+                   context);
+        expectText(display, p, margin, p ? 742 : 456, "INKSTICK / TIME", 1,
+                   GrayLevel::DarkGray, context);
+        // No QR / portal artwork: the old QR block area stays sparse (text only).
+        if (p) {
+            CHECK(blackFraction(display.logical_.data(), kPortW, kPortH, 140, 150, 440,
+                                370) < 0.25);
+        } else {
+            CHECK(blackFraction(display.logical_.data(), kLandW, kLandH, 56, 136, 299,
+                                350) < 0.25);
+        }
+        const std::vector<uint8_t> defaults = captureLogical(display);
 
-    // Portrait error page (AP/portal could not start).
-    AppView port = baseView(Layout::PortraitCCW);
-    port.screen = Screen::TimeSetup;
-    port.time_setup.active = false;
-    port.time_setup.error = "SETUP FAILED";
-    display.reset();
-    CHECK(renderView(display, port));
-    CHECK_EQ(display.last_gray4, false);
-    expectText(display, true, 40, 118, "SETUP FAILED", 2, GrayLevel::DarkGray,
-               "time setup error");
-    expectText(display, true, 40, 690, "AI: BACK", 2, GrayLevel::Black,
-               "time setup error back");
+        // A second configuration changes the rendered values (settings come
+        // from InkPost; the page is read-only). An empty secondary NTP server
+        // and a west offset render explicitly.
+        view.time.utc_offset_minutes = -300;
+        view.time.ntp_server1 = "time.example.com";
+        view.time.ntp_server2.clear();
+        view.time.refresh_minutes = 15;
+        display.reset();
+        CHECK(renderView(display, view));
+        CHECK_EQ(display.last_gray4, false);
+        expectText(display, p, margin, row_y + value_offset, "UTC-05:00", 2,
+                   GrayLevel::Black, context);
+        expectText(display, p, margin, row_y + row_step + value_offset,
+                   "time.example.com", 2, GrayLevel::Black, context);
+        expectText(display, p, margin, row_y + 2 * row_step + value_offset, "NONE", 2,
+                   GrayLevel::Black, context);
+        expectText(display, p, margin, row_y + 3 * row_step + value_offset, "15 MIN", 2,
+                   GrayLevel::Black, context);
+        expectDifferentFrame(defaults, captureLogical(display),
+                             "time info custom config changes frame");
+
+        // Long NTP hostnames are truncated to the content column with "..." so
+        // they can never run past the right margin.
+        view.time.ntp_server1 = std::string(63, 'a');
+        display.reset();
+        CHECK(renderView(display, view));
+        const int max_chars = ((p ? 440 : 744) - margin) / 12;
+        const std::string truncated =
+            std::string(static_cast<size_t>(max_chars - 3), 'a') + "...";
+        expectText(display, p, margin, row_y + row_step + value_offset,
+                   truncated.c_str(), 2, GrayLevel::Black, "time info long ntp");
+
+        // Half-hour positive offset.
+        view.time.utc_offset_minutes = 330;
+        display.reset();
+        CHECK(renderView(display, view));
+        expectText(display, p, margin, row_y + value_offset, "UTC+05:30", 2,
+                   GrayLevel::Black, context);
+    }
 }
 
 // ------------------------------------------------------- all screens/layouts
@@ -1622,15 +1667,17 @@ AppView viewForScreen(Screen screen, Layout layout)
         view.time.utc_offset_minutes = 480;
         view.time.refresh_minutes = 5;
         break;
-    case Screen::TimeSetup:
-        view.time_setup.active = true;
-        view.time_setup.ap_ssid = "INKSTICK-99151C";
+    case Screen::TimeInfo:
+        view.time.utc_offset_minutes = 480;
+        view.time.ntp_server1 = "pool.ntp.org";
+        view.time.ntp_server2 = "ntp.aliyun.com";
+        view.time.refresh_minutes = 5;
         break;
     case Screen::Wifi:
         view.wifi = WifiInfo{};
-        view.wifi.phase = WifiPhase::Setup;
-        view.wifi.ap_active = true;
-        view.wifi.ap_ssid = "INKSTICK-99151C";
+        view.wifi.phase = WifiPhase::BleSetup;
+        view.wifi.ble_name = "INKSTICK-99151C";
+        view.wifi.pin = "123456";
         break;
     case Screen::Device:
         break;
@@ -1655,14 +1702,14 @@ AppView viewForScreen(Screen screen, Layout layout)
 bool screenIsMono(Screen screen)
 {
     return screen == Screen::Wifi || screen == Screen::Device ||
-           screen == Screen::TimeSetup;
+           screen == Screen::TimeInfo;
 }
 
 void testRefreshModesAndRotation()
 {
     const Screen screens[] = {
         Screen::Menu,      Screen::LightDay, Screen::Dashboard,      Screen::Settings,
-        Screen::TimeSetup, Screen::Wifi,     Screen::Device,    Screen::About,
+        Screen::TimeInfo,  Screen::Wifi,     Screen::Device,         Screen::About,
         Screen::PowerMenu, Screen::PowerOffConfirm, Screen::Sleeping, Screen::PoweredOff,
     };
     const Layout layouts[] = {
@@ -1881,12 +1928,12 @@ int main()
     testStaticScreensMatchAssets();
     testMenuStatusGolden();
     testWifiListPhases();
-    testWifiSetupAndFailedPages();
+    testWifiBlePinPages();
     testWifiVisibilityRules();
     testWifiErrorRows();
     testDevicePage();
     testDashboardPage();
-    testTimeSetupPage();
+    testTimeInfoPage();
     testRefreshModesAndRotation();
     testFailurePaths();
     return finishTest("test_ui_renderer");

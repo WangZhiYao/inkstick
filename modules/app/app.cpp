@@ -13,7 +13,6 @@ constexpr uint32_t kImuSettleMs = 700;
 constexpr int64_t kDeviceRefreshIntervalUs = 60LL * 1000 * 1000;
 constexpr int64_t kRetryIntervalUs = 1000LL * 1000;
 constexpr int64_t kOrientationRetryIntervalUs = 200LL * 1000;
-constexpr int64_t kTimeSetupSaveGraceUs = 5LL * 1000 * 1000;
 
 constexpr int kMenuItems = 2;
 constexpr int kSettingsRows = 5;
@@ -77,12 +76,23 @@ void App::boot()
     state_.screen = Screen::Dashboard;
     dashboard_key_rendered_ = -1;
     state_.menu_index = 0;
-    ESP_LOGI(kTag, "Open %s (%s)", screenName(state_.screen), layoutName(state_.layout));
 
     // Consume any WiFi events queued during init and start SNTP if already
     // connected, so the first frame already shows the current state.
     wifi_.poll();
     clock_.service(wifi_.info().phase == WifiPhase::Connected);
+
+    // First boot without stored credentials opens the BLE pairing page straight
+    // away; the power source decides whether the session has a timeout. A
+    // failed start still stays on the WIFI page (which shows the error).
+    const bool external_power = externalPowerPresent();
+    if (wifi_.info().phase == WifiPhase::NotConfigured) {
+        state_.screen = Screen::Wifi;
+        if (!wifi_.startBleSetup(BleSetupRequest{external_power})) {
+            ESP_LOGW(kTag, "WIFI setup could not start: %s", wifi_.info().error.c_str());
+        }
+    }
+    ESP_LOGI(kTag, "Open %s (%s)", screenName(state_.screen), layoutName(state_.layout));
     (void)renderCurrent();
 }
 
@@ -184,17 +194,6 @@ AppView App::makeView() const
         view.sensors = platform_.readSensors(true);
     }
 
-    if (state_.screen == Screen::TimeSetup) {
-        const SetupPortalInfo portal = wifi_.setupPortalInfo();
-        const WifiInfo wifi = wifi_.info();
-        view.time_setup.active = portal.active;
-        view.time_setup.saved = portal.saved;
-        view.time_setup.timed_out = portal.timed_out;
-        view.time_setup.ap_ssid = wifi.ap_ssid;
-        view.time_setup.error =
-            !time_setup_error_.empty() ? time_setup_error_ : portal.error;
-    }
-
     view.arrival_locked = state_.screen == Screen::LightDay &&
                           state_.deck_page == kDeckCards - 1 &&
                           !view.clock.arrival_unlocked;
@@ -207,7 +206,6 @@ void App::step()
     clock_.service(wifi_.info().phase == WifiPhase::Connected);
 
     const int64_t now = platform_.nowUs();
-    handleTimeSetupState(now);
     if (orientation_refresh_pending_ && now >= orientation_retry_at_us_) {
         Orientation orientation = Orientation::Unknown;
         if (platform_.readOrientation(orientation)) {
@@ -400,7 +398,9 @@ void App::enterSettingsRow(int row)
         ESP_LOGI(kTag, "Enter %s", screenName(state_.screen));
         break;
     case 1:
-        openTimeSetup();
+        state_.screen = Screen::TimeInfo;
+        state_.settings_index = kTimeSettingsRow;
+        ESP_LOGI(kTag, "Enter TIME");
         break;
     case 2:
         state_.screen = Screen::Device;
@@ -415,121 +415,10 @@ void App::enterSettingsRow(int row)
     }
 }
 
-SetupPortalRequest App::makeSetupPortalRequest(bool default_time_tab)
+bool App::externalPowerPresent()
 {
-    SetupPortalRequest request;
-    request.default_time_tab = default_time_tab;
-    request.time_current = clock_.config();
-    request.time_apply = [this](const TimeConfig &config, std::string &error) {
-        return clock_.setConfig(config, error);
-    };
-    return request;
-}
-
-void App::openTimeSetup()
-{
-    time_setup_error_.clear();
-    time_setup_saved_at_us_ = 0;
-    state_.screen = Screen::TimeSetup;
-    state_.settings_index = kTimeSettingsRow;
-
-    if (!wifi_.startSetup(makeSetupPortalRequest(true))) {
-        time_setup_error_ = kWifiErrorSetup;
-        ESP_LOGW(kTag, "TIME setup failed: %s", wifi_.info().error.c_str());
-        return;
-    }
-    const WifiInfo info = wifi_.info();
-    ESP_LOGI(kTag, "Open TIME setup (SSID %s, portal %s)", info.ap_ssid.c_str(),
-             kWifiSetupUrl);
-}
-
-void App::stopTimeSetup()
-{
-    wifi_.cancelSetup();
-    // TIME setup uses the same APSTA setup session as WiFi provisioning. After
-    // it ends, resume the stored Wi-Fi connection (the old dedicated settings
-    // AP did this in WifiCore::resumeAfterSettingsAp).
-    if (wifi_.info().phase == WifiPhase::Offline) {
-        (void)wifi_.reconnect();
-    }
-    time_setup_saved_at_us_ = 0;
-    time_setup_error_.clear();
-}
-
-void App::handleTimeSetupState(int64_t now)
-{
-    const bool in_time_setup = state_.screen == Screen::TimeSetup;
-    const bool in_power_flow =
-        state_.screen == Screen::PowerMenu || state_.screen == Screen::PowerOffConfirm;
-    const bool returning_to_time_setup =
-        in_power_flow && state_.power_return_screen == Screen::TimeSetup;
-    if (!in_time_setup && !returning_to_time_setup) {
-        time_setup_saved_at_us_ = 0;
-        return;
-    }
-
-    const SetupPortalInfo info = wifi_.setupPortalInfo();
-    if (info.timed_out) {
-        ESP_LOGW(kTag, "TIME setup timed out; returning to settings");
-        stopTimeSetup();
-        if (in_time_setup) {
-            state_.screen = Screen::Settings;
-            state_.settings_index = kTimeSettingsRow;
-            (void)renderCurrent();
-        } else {
-            state_.power_return_screen = Screen::Settings;
-        }
-        return;
-    }
-    if (info.saved) {
-        if (time_setup_saved_at_us_ == 0) {
-            time_setup_saved_at_us_ = now;
-        }
-        if (now - time_setup_saved_at_us_ >= kTimeSetupSaveGraceUs) {
-            stopTimeSetup();
-            if (in_time_setup) {
-                state_.screen = Screen::Dashboard;
-                dashboard_key_rendered_ = -1;
-                ESP_LOGI(kTag, "TIME settings saved; open %s", screenName(state_.screen));
-                (void)renderCurrent();
-            } else {
-                state_.power_return_screen = Screen::Dashboard;
-            }
-        }
-        return;
-    }
-    time_setup_saved_at_us_ = 0;
-
-    // The unified portal can end from its WIFI tab (credentials saved) or
-    // from the setup timeout. Those paths stop the portal without going
-    // through App's TIME-save grace.
-    if (!info.active && time_setup_error_.empty()) {
-        const WifiInfo wifi = wifi_.info();
-        if (in_time_setup) {
-            if (wifi.phase == WifiPhase::Connecting || wifi.phase == WifiPhase::Connected) {
-                stopTimeSetup();
-                state_.screen = Screen::Wifi;
-                ESP_LOGI(kTag, "WIFI setup finished; open %s", screenName(state_.screen));
-                (void)renderCurrent();
-            } else if (wifi.phase == WifiPhase::Offline ||
-                       wifi.phase == WifiPhase::NotConfigured) {
-                stopTimeSetup();
-                state_.screen = Screen::Settings;
-                state_.settings_index = kTimeSettingsRow;
-                ESP_LOGW(kTag, "TIME setup ended; returning to settings");
-                (void)renderCurrent();
-            }
-        } else {
-            if (wifi.phase == WifiPhase::Connecting || wifi.phase == WifiPhase::Connected) {
-                stopTimeSetup();
-                state_.power_return_screen = Screen::Wifi;
-            } else if (wifi.phase == WifiPhase::Offline ||
-                       wifi.phase == WifiPhase::NotConfigured) {
-                stopTimeSetup();
-                state_.power_return_screen = Screen::Settings;
-            }
-        }
-    }
+    const SensorSnapshot sensors = platform_.readSensors(false);
+    return sensors.charger_ok && sensors.external_power;
 }
 
 void App::toggleSound()
@@ -642,7 +531,7 @@ void App::handleTap(const TapPoint &tap)
         }
         platform_.playSound(SoundCue::Tap);
         if (action == WifiButtonAction::StartSetup) {
-            if (!wifi_.startSetup(makeSetupPortalRequest(false))) {
+            if (!wifi_.startBleSetup(BleSetupRequest{externalPowerPresent()})) {
                 ESP_LOGW(kTag, "WIFI setup could not start: %s", wifi_.info().error.c_str());
             }
         } else if (action == WifiButtonAction::Reconnect) {
@@ -686,12 +575,9 @@ void App::handleRefreshPage()
         executePowerOffChoice();
         break;
     case Screen::Wifi: {
-        const WifiInfo info = wifi_.info();
-        const bool portal = info.ap_active &&
-                            (info.phase == WifiPhase::Setup ||
-                             info.phase == WifiPhase::Connecting ||
-                             info.phase == WifiPhase::Failed);
-        if (portal) {
+        const WifiPhase phase = wifi_.info().phase;
+        if (phase == WifiPhase::BleSetup || phase == WifiPhase::BleConnecting ||
+            phase == WifiPhase::BleFailed) {
             ESP_LOGI(kTag, "Cancel WIFI setup");
             wifi_.cancelSetup();
         } else {
@@ -713,9 +599,8 @@ void App::handleRefreshPage()
         state_.screen = Screen::Settings;
         (void)renderCurrent();
         break;
-    case Screen::TimeSetup:
-        ESP_LOGI(kTag, "TIME setup cancelled");
-        stopTimeSetup();
+    case Screen::TimeInfo:
+        ESP_LOGI(kTag, "Back to settings");
         state_.screen = Screen::Settings;
         state_.settings_index = kTimeSettingsRow;
         (void)renderCurrent();
@@ -861,8 +746,9 @@ void App::enterDeepSleep()
     }
     platform_.playSound(SoundCue::System);
 
-    // End the setup AP/portal before handing control to the power HAL. This
-    // also covers the case where sticky_power waits indefinitely for AI release.
+    // End any BLE pairing session and the WiFi driver (plus SNTP) before
+    // handing control to the power HAL. This also covers the case where
+    // sticky_power waits indefinitely for AI release.
     wifi_.shutdown();
     clock_.shutdown();
     platform_.enterDeepSleep();  // production does not return

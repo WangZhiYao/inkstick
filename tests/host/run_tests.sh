@@ -29,7 +29,6 @@ BASE_FLAGS=(
     -I tests/host/stubs
     -I modules/core/include
     -I modules/clock/include
-    -I modules/portal/include
     -I modules/wifi/include
     -I modules/assets/include
     -I modules/ui/include
@@ -58,31 +57,6 @@ ASSET_OBJS=("$ASSET_DIR/lightday_blob.o" "$ASSET_DIR/ui_blob.o")
 ASSETS_BLOB_OBJ="$ASSET_DIR/assets_blob.o"
 GLYPH_BLOB_OBJ="$ASSET_DIR/dashboard_glyphs_blob.o"
 
-QRCODE_INCLUDE=(-I managed_components/espressif__qrcode/include)
-QRCODE_DIR="managed_components/espressif__qrcode"
-QRCODE_SRCS=(
-    "$QRCODE_DIR/qrcodegen.c"
-    "$QRCODE_DIR/esp_qrcode_wrapper.c"
-    "$QRCODE_DIR/esp_qrcode_main.c"
-)
-for src in "${QRCODE_SRCS[@]}"; do
-    if [[ ! -f "$src" ]]; then
-        echo "error: missing $src" >&2
-        echo "hint: run 'idf.py reconfigure' (or 'idf.py build') once to fetch managed_components" >&2
-        exit 1
-    fi
-done
-QRCODE_OBJS=()
-mkdir -p "$BUILD_DIR/qrcode"
-for src in "${QRCODE_SRCS[@]}"; do
-    # Vendored qrcode is C; compile separately. -include stdlib.h works
-    # around esp_qrcode_main.c missing <stdlib.h> on GCC 16.
-    obj="$BUILD_DIR/qrcode/$(basename "${src%.c}").o"
-    "$CC" -std=c11 -Wall -Wextra -Werror -include stdlib.h \
-        -I tests/host/stubs -I "$QRCODE_DIR/include" \
-        -I "$QRCODE_DIR" -c "$src" -o "$obj"
-    QRCODE_OBJS+=("$obj")
-done
 CANVAS_SRCS=(components/sticky_hal/ui/canvas.cpp components/sticky_hal/ui/font.cpp)
 
 # Explicit registry: add/remove a suite here, in the run calls below, and in
@@ -99,9 +73,6 @@ EXPECTED_SUITES=(
     test_time_settings
     test_wifi_core
     test_portal_form
-    test_captive_dns
-    portal_js_test
-    time_portal_js_test
 )
 SUITES_RUN=()
 
@@ -111,14 +82,6 @@ run_case() {
     echo "== $name =="
     "$CXX" "${BASE_FLAGS[@]}" "$@" -o "$BUILD_DIR/$name.out"
     "$BUILD_DIR/$name.out"
-    SUITES_RUN+=("$name")
-}
-
-run_node_case() {
-    local name="$1"
-    local script="$2"
-    echo "== $name =="
-    node "$script"
     SUITES_RUN+=("$name")
 }
 
@@ -145,14 +108,14 @@ run_case test_assets "${UI_INCLUDES[@]}" \
     modules/assets/frame_store.cpp \
     "${CANVAS_SRCS[@]}" "${ASSET_OBJS[@]}" "$ASSETS_BLOB_OBJ"
 
-run_case test_ui_renderer "${UI_INCLUDES[@]}" "${QRCODE_INCLUDE[@]}" \
+run_case test_ui_renderer "${UI_INCLUDES[@]}" \
     tests/host/test_ui_renderer.cpp modules/ui/ui_renderer.cpp \
     modules/ui/ui_geometry.cpp modules/assets/assets.cpp \
     modules/assets/assets_image.cpp \
     modules/assets/frame_store.cpp modules/assets/glyph_font.cpp \
     modules/clock/wall_clock.cpp modules/clock/time_settings.cpp \
     modules/core/portal_form.cpp \
-    "${CANVAS_SRCS[@]}" "${QRCODE_OBJS[@]}" "${ASSET_OBJS[@]}" "$ASSETS_BLOB_OBJ"
+    "${CANVAS_SRCS[@]}" "${ASSET_OBJS[@]}" "$ASSETS_BLOB_OBJ"
 
 run_case test_glyph_font "${UI_INCLUDES[@]}" \
     tests/host/test_glyph_font.cpp modules/assets/glyph_font.cpp \
@@ -165,12 +128,6 @@ run_case test_wifi_core tests/host/test_wifi_core.cpp modules/wifi/wifi_core.cpp
 
 run_case test_portal_form tests/host/test_portal_form.cpp \
     modules/core/portal_form.cpp
-
-run_case test_captive_dns tests/host/test_captive_dns.cpp \
-    modules/portal/captive_dns.cpp
-
-run_node_case portal_js_test tests/host/portal_js_test.mjs
-run_node_case time_portal_js_test tests/host/time_portal_js_test.mjs
 
 # Fail closed: verify the exact suite set and count, not just a running total.
 exp_count="${#EXPECTED_SUITES[@]}"
