@@ -9,12 +9,12 @@
 //
 // Row hit boxes are derived from the pre-rendered frames (tools/art/
 // render_ui.py and render_lightday.py):
-//   MENU      landscape visual rows y=180..276 / 284..380 (h=96, step 104)
-//             portrait  visual rows y=210..296 / 314..400 (h=86, step 104)
-//   SETTINGS  landscape visual rows 148..208 / 218..278 / 288..348 / 358..418
-//                                  (double-line, 4 visible slots)
-//             portrait  visual rows 166..230 / 236..300 / 306..370 / 376..440 /
-//                                  446..510 / 516..580
+//   MENU      landscape visual rows y=180..244 / 244..308 (h=64, step 64, no gap)
+//             portrait  visual rows y=210..274 / 274..338 (h=64, step 64, no gap)
+//   SETTINGS  landscape visual rows 148..212 / 212..276 / 276..340 / 340..404
+//                                  (double-line, 4 visible slots; h=64, step 64)
+//             portrait  visual rows 166..230 / 230..294 / 294..358 / 358..422 /
+//                                  422..486 / 486..550
 //   POWER     landscape visual rows 196..260 / 268..332 / 340..404
 //             portrait  visual rows 210..296 / 304..390 / 398..484
 //   POWER OFF? landscape visual rows 286..346 / 358..418
@@ -39,31 +39,32 @@ struct HitStrip {
     int count;
 };
 
-// MENU: landscape x=24..776, rows 176..280 / 280..384;
-//       portrait  x=20..460, rows 206..305 / 305..404.
+// MENU (64 px bars, step 64, rows touch at y=244 / 274; 4 px outer padding):
+//       landscape x=24..776, rows 176..244 / 244..312;
+//       portrait  x=20..460, rows 206..274 / 274..342.
 constexpr HitStrip kMenuLandscape{
-    {{24, 176, 752, 104}, {24, 280, 752, 104}}, 2};
+    {{24, 176, 752, 68}, {24, 244, 752, 68}}, 2};
 constexpr HitStrip kMenuPortrait{
-    {{20, 206, 440, 99}, {20, 305, 440, 99}}, 2};
+    {{20, 206, 440, 68}, {20, 274, 440, 68}}, 2};
 
-// SETTINGS (double-line rows; current items WIFI / TIME / DEVICE / SOUND /
-// ABOUT): landscape x=24..776, 4 visible rows 144..213 / 213..283 / 283..353 /
-// 353..422; portrait x=20..460, 6 visible rows 162..233 / 233..303 / 303..373 /
-// 373..443 / 443..513 / 513..584. Portrait's last slot is reserved for the
-// 6th item; App ignores empty slots.
+// SETTINGS (double-line rows, 64 px bars, step 64, rows touch; current items
+// WIFI / TIME / DEVICE / SOUND / ABOUT): landscape x=24..776, 4 visible rows
+// 144..212 / 212..276 / 276..340 / 340..408; portrait x=20..460, 6 visible rows
+// 162..230 / 230..294 / 294..358 / 358..422 / 422..486 / 486..554. Portrait's
+// last slot is reserved for the 6th item; App ignores empty slots.
 constexpr HitStrip kSettingsLandscape{
-    {{24, 144, 752, 69},
-     {24, 213, 752, 70},
-     {24, 283, 752, 70},
-     {24, 353, 752, 69}},
+    {{24, 144, 752, 68},
+     {24, 212, 752, 64},
+     {24, 276, 752, 64},
+     {24, 340, 752, 68}},
     4};
 constexpr HitStrip kSettingsPortrait{
-    {{20, 162, 440, 71},
-     {20, 233, 440, 70},
-     {20, 303, 440, 70},
-     {20, 373, 440, 70},
-     {20, 443, 440, 70},
-     {20, 513, 440, 71}},
+    {{20, 162, 440, 68},
+     {20, 230, 440, 64},
+     {20, 294, 440, 64},
+     {20, 358, 440, 64},
+     {20, 422, 440, 64},
+     {20, 486, 440, 68}},
     6};
 
 // POWER menu (SLEEP / POWER OFF / CANCEL): landscape x=24..776,

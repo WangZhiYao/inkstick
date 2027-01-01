@@ -66,12 +66,12 @@ struct StripSpec {
     RowRange rows[6];
 };
 
-constexpr StripSpec kMenuLand{24, 776, 2, {{176, 280}, {280, 384}}};
-constexpr StripSpec kMenuPort{20, 460, 2, {{206, 305}, {305, 404}}};
+constexpr StripSpec kMenuLand{24, 776, 2, {{176, 244}, {244, 312}}};
+constexpr StripSpec kMenuPort{20, 460, 2, {{206, 274}, {274, 342}}};
 constexpr StripSpec kSettingsLand{
-    24, 776, 4, {{144, 213}, {213, 283}, {283, 353}, {353, 422}}};
+    24, 776, 4, {{144, 212}, {212, 276}, {276, 340}, {340, 408}}};
 constexpr StripSpec kSettingsPort{
-    20, 460, 6, {{162, 233}, {233, 303}, {303, 373}, {373, 443}, {443, 513}, {513, 584}}};
+    20, 460, 6, {{162, 230}, {230, 294}, {294, 358}, {358, 422}, {422, 486}, {486, 554}}};
 constexpr StripSpec kPowerMenuLand{24, 776, 3, {{192, 264}, {264, 336}, {336, 408}}};
 constexpr StripSpec kPowerMenuPort{20, 460, 3, {{206, 300}, {300, 394}, {394, 488}}};
 constexpr StripSpec kPowerOffLand{24, 776, 2, {{282, 352}, {352, 422}}};
@@ -227,16 +227,16 @@ void testRectContains()
 
 void testTargetedBoundaries()
 {
-    // MENU landscape: split gap between visual rows 180..276 / 284..380 at
-    // y=280; strip padded to 176..384 and x=24..776.
+    // MENU landscape: 64 px visual rows 180..244 / 244..308 touching at
+    // y=244; strip padded to 176..312 and x=24..776.
     for (Layout layout : {Layout::Landscape, Layout::Landscape180}) {
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 24, 176).index, 0);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 775, 279).index, 0);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 24, 280).index, 1);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 775, 383).index, 1);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 775, 243).index, 0);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 24, 244).index, 1);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 775, 311).index, 1);
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 400, 228).index, 0);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 400, 332).index, 1);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 400, 384).kind,
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 400, 280).index, 1);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 400, 312).kind,
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 23, 228).kind,
                  HitKind::None);
@@ -244,30 +244,30 @@ void testTargetedBoundaries()
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 24, 175).kind,
                  HitKind::None);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 24, 384).kind,
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 24, 312).kind,
                  HitKind::None);
     }
-    // MENU portrait: x=20..460, rows 206..305 / 305..404.
+    // MENU portrait: x=20..460, rows 206..274 / 274..342.
     for (Layout layout : {Layout::PortraitCW, Layout::PortraitCCW}) {
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 20, 206).index, 0);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 459, 304).index, 0);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 20, 305).index, 1);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 459, 403).index, 1);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 459, 273).index, 0);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 20, 274).index, 1);
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 459, 341).index, 1);
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 19, 250).kind,
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 460, 250).kind,
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 20, 205).kind,
                  HitKind::None);
-        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 20, 404).kind,
+        CHECK_EQ(hitTest(Screen::Menu, layout, WifiPhase::NotConfigured, 20, 342).kind,
                  HitKind::None);
     }
 
-    // SETTINGS landscape rows (4 visible slots, double-line): 144..213 /
-    // 213..283 / 283..353 / 353..422.
+    // SETTINGS landscape rows (4 visible slots, double-line): 144..212 /
+    // 212..276 / 276..340 / 340..408.
     for (Layout layout : {Layout::Landscape, Layout::Landscape180}) {
-        const int starts[] = {144, 213, 283, 353};
-        const int ends[] = {213, 283, 353, 422};
+        const int starts[] = {144, 212, 276, 340};
+        const int ends[] = {212, 276, 340, 408};
         for (int row = 0; row < 4; ++row) {
             CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 24,
                              starts[row])
@@ -280,18 +280,18 @@ void testTargetedBoundaries()
         }
         CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 400, 143).kind,
                  HitKind::None);
-        CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 400, 422).kind,
+        CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 400, 408).kind,
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 23, 210).kind,
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 776, 210).kind,
                  HitKind::None);
     }
-    // SETTINGS portrait rows (6 slots): 162..233 / 233..303 / 303..373 /
-    // 373..443 / 443..513 / 513..584.
+    // SETTINGS portrait rows (6 slots): 162..230 / 230..294 / 294..358 /
+    // 358..422 / 422..486 / 486..554.
     for (Layout layout : {Layout::PortraitCW, Layout::PortraitCCW}) {
-        const int starts[] = {162, 233, 303, 373, 443, 513};
-        const int ends[] = {233, 303, 373, 443, 513, 584};
+        const int starts[] = {162, 230, 294, 358, 422, 486};
+        const int ends[] = {230, 294, 358, 422, 486, 554};
         for (int row = 0; row < 6; ++row) {
             CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 20,
                              starts[row])
@@ -304,7 +304,7 @@ void testTargetedBoundaries()
         }
         CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 240, 161).kind,
                  HitKind::None);
-        CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 240, 584).kind,
+        CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 240, 554).kind,
                  HitKind::None);
         CHECK_EQ(hitTest(Screen::Settings, layout, WifiPhase::NotConfigured, 19, 210).kind,
                  HitKind::None);

@@ -242,8 +242,8 @@ void testMenu()
     std::vector<int> seen(assets_manifest::kUiFrameCount, 0);
     LogicalFrame land(false);
     LogicalFrame port(true);
-    const int land_rows[2] = {180, 284};
-    const int port_rows[2] = {210, 314};
+    const int land_rows[2] = {180, 244};
+    const int port_rows[2] = {210, 274};
     for (int selected = 0; selected < assets_manifest::kMenuFrames; ++selected) {
         char context[64];
         std::snprintf(context, sizeof(context), "menu land selected=%d", selected);
@@ -251,14 +251,14 @@ void testMenu()
         const int land_index = assets_manifest::menuIndex(selected, false);
         recordIndex(seen, land_index, context);
         expectFrame(land, g_ui_frames[static_cast<size_t>(land_index)], context);
-        checkBand(land.bytes, 800, 480, selected, 2, land_rows, 96, 36, 764, context);
+        checkBand(land.bytes, 800, 480, selected, 2, land_rows, 64, 36, 764, context);
 
         std::snprintf(context, sizeof(context), "menu portrait selected=%d", selected);
         CHECK_EQ(assets_menu(port.canvas, selected, true), ESP_OK);
         const int port_index = assets_manifest::menuIndex(selected, true);
         recordIndex(seen, port_index, context);
         expectFrame(port, g_ui_frames[static_cast<size_t>(port_index)], context);
-        checkBand(port.bytes, 480, 800, selected, 2, port_rows, 86, 28, 452, context);
+        checkBand(port.bytes, 480, 800, selected, 2, port_rows, 64, 30, 450, context);
     }
     for (int index = 0; index < assets_manifest::kMenuBase + 2 * assets_manifest::kMenuFrames;
          ++index) {
@@ -274,8 +274,8 @@ void testSettings()
     std::vector<int> seen(assets_manifest::kUiFrameCount, 0);
     LogicalFrame land(false);
     LogicalFrame port(true);
-    const int land_rows[4] = {148, 218, 288, 358};
-    const int port_rows[5] = {166, 236, 306, 376, 446};
+    const int land_rows[4] = {148, 212, 276, 340};
+    const int port_rows[5] = {166, 230, 294, 358, 422};
     for (int portrait = 0; portrait < 2; ++portrait) {
         LogicalFrame &frame = portrait != 0 ? port : land;
         for (int sound = 0; sound < 2; ++sound) {
@@ -298,7 +298,7 @@ void testSettings()
                     // row 1, so selected row 4 is drawn in slot 3.
                     const int start = selected >= 4 ? selected - 3 : 0;
                     const int selected_slot = selected - start;
-                    checkBand(frame.bytes, 800, 480, selected_slot, 4, land_rows, 60, 36,
+                    checkBand(frame.bytes, 800, 480, selected_slot, 4, land_rows, 64, 36,
                               764,
                               context);
                 }

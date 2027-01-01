@@ -487,8 +487,8 @@ struct Harness {
 };
 
 // Logical row centers matching the current geometry (landscape).
-constexpr int kMenuSettingsX = 400, kMenuSettingsY = 332;
-constexpr int kMenuSettingsPortraitY = 350;
+constexpr int kMenuSettingsX = 400, kMenuSettingsY = 282;
+constexpr int kMenuSettingsPortraitY = 310;
 constexpr int kSettingsWifiX = 400, kSettingsWifiY = 178;
 constexpr int kSettingsTimeX = 400, kSettingsTimeY = 248;
 constexpr int kSettingsDeviceX = 400, kSettingsDeviceY = 318;
@@ -547,7 +547,7 @@ void openSettings(Harness &h)
 
 int settingsRowCenterY(Layout layout, int slot)
 {
-    return (isPortrait(layout) ? 198 : 178) + slot * 70;
+    return (isPortrait(layout) ? 198 : 178) + slot * 64;
 }
 
 void openAboutIn(Harness &h, Layout layout)
@@ -682,19 +682,19 @@ void testMenuNavigationAndGeometry()
     CHECK_EQ(h.lastView().screen, Screen::Settings);
     CHECK_EQ(h.lastView().settings_index, 0);
 
-    // Gap between MENU rows is split at y=280: 280 hits SETTINGS, 279 hits DASHBOARD.
+    // MENU rows touch at y=244: 244 hits SETTINGS, 243 hits DASHBOARD.
     Harness g;
     setClock(g, true, 12, 0);
     g.boot();
     enterMenu(g);
-    g.platform.pushTapLogical(Layout::Landscape, 400, 280);
+    g.platform.pushTapLogical(Layout::Landscape, 400, 244);
     g.step();
     CHECK_EQ(g.lastView().screen, Screen::Settings);
     Harness g2;
     setClock(g2, true, 12, 0);
     g2.boot();
     enterMenu(g2);
-    g2.platform.pushTapLogical(Layout::Landscape, 400, 279);
+    g2.platform.pushTapLogical(Layout::Landscape, 400, 243);
     g2.step();
     CHECK_EQ(g2.lastView().screen, Screen::Dashboard);
 
@@ -729,7 +729,7 @@ void testMenuNavigationAndGeometry()
     s.platform.push(InputEvent::RefreshPage);
     s.step();
     CHECK_EQ(s.lastView().screen, Screen::Settings);
-    s.platform.pushTapLogical(Layout::Landscape, 400, 353);  // ABOUT slot first pixel
+    s.platform.pushTapLogical(Layout::Landscape, 400, 340);  // ABOUT slot first pixel
     s.step();
     CHECK_EQ(s.lastView().screen, Screen::About);
 }
@@ -1668,8 +1668,8 @@ void testPowerOffDayNightAndFailure()
 
 void testTapCoordinateTransformAcrossLayouts()
 {
-    // Menu SETTINGS row center is logical (400,288); panel coords differ per
-    // layout. App must map them through panelToLogical.
+    // MENU SETTINGS row tap is logical (400,282) landscape / (400,310) portrait;
+    // panel coords differ per layout. App must map them through panelToLogical.
     for (Layout layout : {Layout::Landscape, Layout::Landscape180, Layout::PortraitCW,
                           Layout::PortraitCCW}) {
         Harness h;
