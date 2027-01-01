@@ -58,6 +58,13 @@ WifiEvent WifiEvent::bleTokenIssued()
     return event;
 }
 
+WifiEvent WifiEvent::bleStoreFailedIssued()
+{
+    WifiEvent event;
+    event.type = WifiEventType::BleStoreFailedIssued;
+    return event;
+}
+
 WifiAction WifiAction::simple(WifiActionType type)
 {
     WifiAction action;
@@ -120,11 +127,15 @@ void WifiCore::clearBleState()
     secure_session_ = false;
     token_ready_ = false;
     token_issued_ = false;
+    save_failed_ble_ = false;
+    store_failed_served_ = false;
     pin_.clear();
     ble_started_us_ = 0;
     ble_last_activity_us_ = 0;
     ble_connected_us_ = 0;
     token_issued_us_ = 0;
+    save_failed_us_ = 0;
+    store_failed_served_us_ = 0;
 }
 
 std::string WifiCore::displaySsid() const
@@ -315,8 +326,9 @@ WifiResult WifiCore::cancelSetup()
     }
 
     const bool was_connecting = phase_ == WifiPhase::BleConnecting;
+    const bool save_failed_grace = save_failed_ble_;
     result.actions.push_back(WifiAction::simple(WifiActionType::StopBleServices));
-    if (was_connecting) {
+    if (was_connecting || save_failed_grace) {
         result.actions.push_back(WifiAction::simple(WifiActionType::DisconnectSta));
     }
 
@@ -524,7 +536,10 @@ WifiResult WifiCore::onSaveResult(bool saved, int64_t now_us)
         result.notice = WifiNotice::StaConnected;
     } else {
         // Do not commit pending credentials/token: old stored credentials and
-        // the old device token stay. Stop BLE, drop the STA link.
+        // the old device token stay. Keep the BLE session + STA link up for the
+        // STORE_FAILED grace so the token endpoint can report the failure;
+        // finishSaveFailedGrace() stops BLE + disconnects STA after the
+        // response is served (or after the 30 s cap).
         phase_ = stored_.ssid.empty() ? WifiPhase::NotConfigured : WifiPhase::Offline;
         error_ = kWifiErrorSave;
         pending_ = WifiCredentials{};
@@ -533,9 +548,11 @@ WifiResult WifiCore::onSaveResult(bool saved, int64_t now_us)
         clearAttemptState();
         token_ready_ = false;
         token_issued_ = false;
-        clearBleState();
-        result.actions.push_back(WifiAction::simple(WifiActionType::StopBleServices));
-        result.actions.push_back(WifiAction::simple(WifiActionType::DisconnectSta));
+        token_issued_us_ = 0;
+        save_failed_ble_ = true;
+        store_failed_served_ = false;
+        save_failed_us_ = now_us;
+        store_failed_served_us_ = 0;
         result.notice = WifiNotice::SaveFailed;
     }
     return result;
@@ -713,6 +730,16 @@ WifiResult WifiCore::handleEvent(const WifiEvent &event, int64_t now_us)
         result.notice = WifiNotice::BleTokenIssued;
         return result;
     }
+
+    case WifiEventType::BleStoreFailedIssued: {
+        if (!save_failed_ble_ || store_failed_served_) {
+            return result;
+        }
+        store_failed_served_ = true;
+        store_failed_served_us_ = now_us;
+        result.notice = WifiNotice::BleStoreFailedServed;
+        return result;
+    }
     }
     return result;
 }
@@ -755,6 +782,16 @@ void WifiCore::stopBleSession(WifiResult &result, WifiNotice notice,
     result.notice = notice;
 }
 
+void WifiCore::finishSaveFailedGrace(WifiResult &result, WifiNotice notice)
+{
+    result.actions.push_back(WifiAction::simple(WifiActionType::StopBleServices));
+    result.actions.push_back(WifiAction::simple(WifiActionType::DisconnectSta));
+    clearBleState();
+    phase_ = stored_.ssid.empty() ? WifiPhase::NotConfigured : WifiPhase::Offline;
+    error_ = kWifiErrorSave;
+    result.notice = notice;
+}
+
 WifiResult WifiCore::poll(int64_t now_us)
 {
     WifiResult result;
@@ -783,6 +820,21 @@ WifiResult WifiCore::poll(int64_t now_us)
     }
 
     if (ble_active_) {
+        // Save-failed grace: the token endpoint serves STORE_FAILED while BLE
+        // stays up; stop ~500 ms after it was served, or 30 s after the failure
+        // when it was never fetched.
+        if (save_failed_ble_) {
+            if (store_failed_served_ &&
+                now_us >= store_failed_served_us_ + config_.ble_token_stop_delay_us) {
+                finishSaveFailedGrace(result, WifiNotice::BleStoreFailedStop);
+                return result;
+            }
+            if (!store_failed_served_ &&
+                now_us - save_failed_us_ >= config_.ble_token_timeout_us) {
+                finishSaveFailedGrace(result, WifiNotice::BleStoreFailedTimeout);
+                return result;
+            }
+        }
         // Battery-powered sessions have an inactivity limit (exempt once the
         // secure session is up) plus a hard cap; USB sessions have no limit.
         if (!external_power_) {

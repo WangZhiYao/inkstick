@@ -26,6 +26,7 @@ rm -f "$BUILD_DIR"/*.o "$BUILD_DIR"/*.out 2>/dev/null || true
 
 BASE_FLAGS=(
     -std=c++17 -Wall -Wextra -Werror
+    -pthread
     -I tests/host/stubs
     -I modules/core/include
     -I modules/clock/include
@@ -34,6 +35,7 @@ BASE_FLAGS=(
     -I modules/ui/include
     -I modules/sound/include
     -I modules/app/include
+    -I modules/lan/include
 )
 UI_INCLUDES=(-I components/sticky_hal/ui)
 ASSET_DIR="$BUILD_DIR/assets"
@@ -73,6 +75,8 @@ EXPECTED_SUITES=(
     test_time_settings
     test_wifi_core
     test_portal_form
+    test_lan_protocol
+    test_lan_core
 )
 SUITES_RUN=()
 
@@ -128,6 +132,14 @@ run_case test_wifi_core tests/host/test_wifi_core.cpp modules/wifi/wifi_core.cpp
 
 run_case test_portal_form tests/host/test_portal_form.cpp \
     modules/core/portal_form.cpp
+
+run_case test_lan_protocol tests/host/test_lan_protocol.cpp \
+    modules/lan/lan_protocol.cpp modules/clock/time_settings.cpp \
+    modules/core/portal_form.cpp
+
+run_case test_lan_core tests/host/test_lan_core.cpp \
+    modules/lan/lan_core.cpp modules/lan/lan_protocol.cpp \
+    modules/clock/time_settings.cpp modules/core/portal_form.cpp
 
 # Fail closed: verify the exact suite set and count, not just a running total.
 exp_count="${#EXPECTED_SUITES[@]}"

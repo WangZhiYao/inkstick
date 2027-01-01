@@ -37,8 +37,8 @@ bool screenHasNavigation(Screen screen)
 
 }  // namespace
 
-App::App(AppPlatform &platform, WifiService &wifi, Clock &clock)
-    : platform_(platform), wifi_(wifi), clock_(clock)
+App::App(AppPlatform &platform, WifiService &wifi, Clock &clock, LanService &lan)
+    : platform_(platform), wifi_(wifi), clock_(clock), lan_(lan)
 {
 }
 
@@ -55,6 +55,13 @@ void App::boot()
     // Ignore input from the moment boot starts: anything tapped while the first
     // frame is being prepared must not replay on the freshly painted MENU.
     platform_.setInputBusy(true);
+
+    // Consume any WiFi events queued during init, start SNTP if already
+    // connected, and publish the initial LAN status/config snapshot before the
+    // IMU settle so the HTTP snapshots are fresh as soon as the server is up.
+    wifi_.poll();
+    clock_.service(wifi_.info().phase == WifiPhase::Connected);
+    pollLan();
 
     // The IMU driver debounces five stable samples (~600 ms) before publishing
     // an orientation. Wait for that before the first frame.
@@ -76,11 +83,6 @@ void App::boot()
     state_.screen = Screen::Dashboard;
     dashboard_key_rendered_ = -1;
     state_.menu_index = 0;
-
-    // Consume any WiFi events queued during init and start SNTP if already
-    // connected, so the first frame already shows the current state.
-    wifi_.poll();
-    clock_.service(wifi_.info().phase == WifiPhase::Connected);
 
     // First boot without stored credentials opens the BLE pairing page straight
     // away; the power source decides whether the session has a timeout. A
@@ -165,6 +167,10 @@ bool App::renderCurrent()
         dashboard_offset_rendered_ = view.time.utc_offset_minutes;
         dashboard_refresh_rendered_ = view.time.refresh_minutes;
         break;
+    case Screen::TimeInfo:
+        time_info_rendered_ = view.time;
+        time_info_rendered_valid_ = true;
+        break;
     default:
         break;
     }
@@ -204,6 +210,7 @@ void App::step()
 {
     wifi_.poll();
     clock_.service(wifi_.info().phase == WifiPhase::Connected);
+    pollLan();
 
     const int64_t now = platform_.nowUs();
     if (orientation_refresh_pending_ && now >= orientation_retry_at_us_) {
@@ -259,6 +266,10 @@ void App::step()
         }
     } else if (state_.screen == Screen::Wifi) {
         if (wifi_.info() != wifi_rendered_) {
+            (void)renderCurrent();
+        }
+    } else if (state_.screen == Screen::TimeInfo) {
+        if (time_info_rendered_valid_ && clock_.config() != time_info_rendered_) {
             (void)renderCurrent();
         }
     }
@@ -419,6 +430,46 @@ bool App::externalPowerPresent()
 {
     const SensorSnapshot sensors = platform_.readSensors(false);
     return sensors.charger_ok && sensors.external_power;
+}
+
+void App::pollLan()
+{
+    const SensorSnapshot sensors = platform_.readSensors(false);
+    const WifiInfo info = wifi_.info();
+
+    LanObservation observation;
+    const int64_t now_us = platform_.nowUs();
+    observation.uptime_s = now_us > 0 ? static_cast<uint64_t>(now_us / 1000000) : 0;
+    observation.wifi_connected = info.phase == WifiPhase::Connected && !info.ip.empty();
+    observation.ssid = info.ssid;
+    observation.ip = observation.wifi_connected ? info.ip : std::string();
+    int rssi_dbm = 0;
+    if (observation.wifi_connected && wifi_.rssi(rssi_dbm)) {
+        observation.rssi_ok = true;
+        observation.rssi = rssi_dbm;
+    }
+    observation.battery_ok = sensors.battery_ok;
+    observation.battery_percent_ok = sensors.battery_ok;
+    observation.battery_percent = sensors.battery_percent;
+    // The board exposes external/USB power presence (charger enabled); there
+    // is no independent charge-current/full signal in readSensors(false), so
+    // `charging` mirrors the external power reading instead of being invented.
+    const bool external_power = sensors.charger_ok && sensors.external_power;
+    observation.charging = external_power;
+    observation.external_power = external_power;
+
+    TimeConfig pending;
+    if (lan_.poll(observation, clock_.config(), pending)) {
+        std::string error;
+        const bool ok = clock_.setConfig(pending, error);
+        if (ok) {
+            // Apply SNTP server changes before releasing the HTTP 200.
+            clock_.service(wifi_.info().phase == WifiPhase::Connected);
+        } else {
+            ESP_LOGW(kTag, "LAN time config not saved: %s", error.c_str());
+        }
+        lan_.completeTimeConfig(ok, error, ok ? pending : TimeConfig{});
+    }
 }
 
 void App::toggleSound()
@@ -746,9 +797,11 @@ void App::enterDeepSleep()
     }
     platform_.playSound(SoundCue::System);
 
-    // End any BLE pairing session and the WiFi driver (plus SNTP) before
-    // handing control to the power HAL. This also covers the case where
-    // sticky_power waits indefinitely for AI release.
+    // Stop HTTP/mDNS (LAN API) first, then end any BLE pairing session and
+    // the WiFi driver (plus SNTP), before handing control to the power HAL.
+    // This also covers the case where sticky_power waits indefinitely for AI
+    // release: nothing may still be listening or advertising.
+    lan_.shutdown();
     wifi_.shutdown();
     clock_.shutdown();
     platform_.enterDeepSleep();  // production does not return
@@ -784,6 +837,7 @@ void App::performPowerOff()
     ESP_LOGI(kTag, "Power-off page settled; dropping rails");
 
     platform_.playSound(SoundCue::System);
+    lan_.shutdown();
     wifi_.shutdown();
     clock_.shutdown();
     platform_.powerOff();  // production does not return

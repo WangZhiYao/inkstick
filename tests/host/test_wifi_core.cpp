@@ -797,7 +797,9 @@ void testBleConnectedSaveAndTokenGrace()
 
 void testBleSaveFailure()
 {
-    // With old stored credentials: old creds must survive, BLE stops, STA drops.
+    // With old stored credentials: old creds must survive; BLE stays up in the
+    // STORE_FAILED grace (phase Offline + save error), then STORE_FAILED served
+    // -> ~500 ms later StopBleServices + DisconnectSta.
     WifiCore core = makeCore();
     int64_t t = 0;
     const WifiCredentials old_creds = creds("OldNet", "oldpass12");
@@ -812,18 +814,45 @@ void testBleSaveFailure()
     t += kSec;
     r = core.handleEvent(WifiEvent::bleConnected("10.0.0.5", kToken), t);
     CHECK(actionOf(r, AT::SaveCredentials) != nullptr);
+
+    // STORE_FAILED before the save result is ignored.
+    r = core.handleEvent(WifiEvent::bleStoreFailedIssued(), t + 1);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+
     t += 1000;
     r = core.onSaveResult(false, t);
     CHECK_EQ(r.notice, WN::SaveFailed);
+    CHECK_NO_ACTIONS(r);
+    CHECK(core.bleActive());
+    // Old credentials preserved in Offline; PIN stays in memory while BLE is up.
+    CHECK_INFO(core.info(), WifiPhase::Offline, "OldNet", "", kWifiErrorSave, kPin);
+    CHECK(core.hasStoredCredentials());
+
+    // Serving STORE_FAILED starts the 500 ms stop grace; duplicates are ignored.
+    r = core.handleEvent(WifiEvent::bleStoreFailedIssued(), t + 100);
+    CHECK_EQ(r.notice, WN::BleStoreFailedServed);
+    CHECK_NO_ACTIONS(r);
+    r = core.handleEvent(WifiEvent::bleStoreFailedIssued(), t + 200);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK_NO_ACTIONS(r);
+    // Not yet 500 ms after the response: BLE stays up.
+    r = core.poll(t + 100 + kBleTokenStopDelayUs - 1);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
+    CHECK(core.bleActive());
+    // 500 ms after the response: stop BLE + disconnect STA.
+    r = core.poll(t + 100 + kBleTokenStopDelayUs);
+    CHECK_EQ(r.notice, WN::BleStoreFailedStop);
     CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
     CHECK(!core.bleActive());
     CHECK_INFO(core.info(), WifiPhase::Offline, "OldNet", "", kWifiErrorSave, "");
-    CHECK(core.hasStoredCredentials());
 
     // Token grace timers are gone; no further token stop/notice.
-    r = core.poll(t + kBleTokenTimeoutUs + kSec);
+    r = core.poll(t + kBleTokenTimeoutUs + 10 * kSec);
     CHECK_NO_ACTIONS(r);
     CHECK_EQ(r.notice, WN::None);
+    CHECK_EQ(core.info().phase, WifiPhase::Offline);
 
     // The old credentials are still what reconnect() programs.
     r = core.reconnect(t + 2 * kSec);
@@ -833,7 +862,8 @@ void testBleSaveFailure()
     const WifiAction *apply = actionOf(r, AT::ApplyStaConfig);
     CHECK(apply != nullptr && apply->creds == old_creds);
 
-    // Without any stored credentials: back to NotConfigured + save error.
+    // Without any stored credentials: back to NotConfigured + save error; the
+    // same grace applies and times out 30 s after the failure if never fetched.
     WifiCore fresh = makeCore();
     int64_t ft = 0;
     driveToBleConnecting(fresh, ft, false, "NewNet", "newpass1");
@@ -842,15 +872,51 @@ void testBleSaveFailure()
     ft += 1000;
     r = fresh.onSaveResult(false, ft);
     CHECK_EQ(r.notice, WN::SaveFailed);
-    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
-    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", kWifiErrorSave, "");
+    CHECK_NO_ACTIONS(r);
+    CHECK(fresh.bleActive());
+    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", kWifiErrorSave, kPin);
     CHECK(!fresh.hasStoredCredentials());
+    r = fresh.poll(ft + kBleTokenTimeoutUs - 1);
+    CHECK_NO_ACTIONS(r);
+    CHECK(fresh.bleActive());
+    r = fresh.poll(ft + kBleTokenTimeoutUs);
+    CHECK_EQ(r.notice, WN::BleStoreFailedTimeout);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
+    CHECK(!fresh.bleActive());
+    CHECK_INFO(fresh.info(), WifiPhase::NotConfigured, "", "", kWifiErrorSave, "");
+    // No late timeout after the grace ended.
+    r = fresh.poll(ft + kBleTokenTimeoutUs + kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
 
     // onSaveResult with no pending save is a no-op.
     r = fresh.onSaveResult(false, ft);
     CHECK_NO_ACTIONS(r);
     CHECK_EQ(r.notice, WN::None);
     CHECK_EQ(fresh.info().error, kWifiErrorSave);
+}
+
+void testBleSaveFailureCancel()
+{
+    // Cancel during the STORE_FAILED grace stops BLE and disconnects the STA
+    // that the provisioning manager kept connected, then returns to NotConfigured.
+    WifiCore core = makeCore();
+    int64_t t = 0;
+    driveToBleConnecting(core, t, false, "NewNet", "newpass1");
+    t += kSec;
+    core.handleEvent(WifiEvent::bleConnected("10.0.0.5", kToken), t);
+    t += 1000;
+    WifiResult r = core.onSaveResult(false, t);
+    CHECK_EQ(r.notice, WN::SaveFailed);
+    CHECK(core.bleActive());
+    r = core.cancelSetup();
+    CHECK_EQ(r.notice, WN::BleCancelled);
+    CHECK_ACTIONS(r, AT::StopBleServices, AT::DisconnectSta);
+    CHECK(!core.bleActive());
+    CHECK_INFO(core.info(), WifiPhase::NotConfigured, "", "", "", "");
+    r = core.poll(t + kBleTokenTimeoutUs + kSec);
+    CHECK_NO_ACTIONS(r);
+    CHECK_EQ(r.notice, WN::None);
 }
 
 void testBleSecureSessionAndActivity()
@@ -1418,6 +1484,7 @@ int main()
     testBleCredFailed();
     testBleConnectedSaveAndTokenGrace();
     testBleSaveFailure();
+    testBleSaveFailureCancel();
     testBleSecureSessionAndActivity();
     testBleTimeoutsUsbAndBattery();
     testBleDriverEventsIgnored();

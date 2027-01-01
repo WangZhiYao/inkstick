@@ -9,6 +9,7 @@ idf_component_register(
         ui
         clock
         wifi
+        lan
     PRIV_REQUIRES
         sound
         sticky_hal

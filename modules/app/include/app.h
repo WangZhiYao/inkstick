@@ -2,6 +2,7 @@
 
 #include "app_platform.h"
 #include "clock.h"
+#include "lan_service.h"
 #include "ui_geometry.h"
 #include "wifi_setup.h"
 
@@ -11,7 +12,7 @@
 // Clock seams.
 class App {
 public:
-    App(AppPlatform &platform, WifiService &wifi, Clock &clock);
+    App(AppPlatform &platform, WifiService &wifi, Clock &clock, LanService &lan);
 
     // Production loop: boot() followed by step() forever.
     void run();
@@ -39,6 +40,7 @@ private:
     AppPlatform &platform_;
     WifiService &wifi_;
     Clock &clock_;
+    LanService &lan_;
     State state_;
 
     // Refresh bookkeeping is only committed after a successful refresh.
@@ -62,6 +64,8 @@ private:
     bool dashboard_sntp_rendered_ = false;
     int dashboard_offset_rendered_ = 0;
     int dashboard_refresh_rendered_ = 0;
+    TimeConfig time_info_rendered_;
+    bool time_info_rendered_valid_ = false;
 
     AppView makeView() const;
     bool renderCurrent();
@@ -72,6 +76,9 @@ private:
     // Samples the charger/USB state once (light sensor read) for a new BLE
     // pairing session: on USB the session has no timeout, on battery it does.
     bool externalPowerPresent();
+    // Main-task LAN pump: samples the status inputs and applies a pending time
+    // config through Clock::setConfig before releasing the HTTP response.
+    void pollLan();
     void toggleSound();
     void executePowerMenuChoice();
     void executePowerOffChoice();

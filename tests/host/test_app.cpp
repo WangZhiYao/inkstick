@@ -245,6 +245,8 @@ public:
     bool start_ble_setup_result = true;
     bool reconnect_result = true;
     bool forget_result = true;
+    bool rssi_ok = true;
+    int rssi_value = -55;
     std::vector<std::string> *calls = nullptr;
 
     FakeWifi()
@@ -329,6 +331,15 @@ public:
     }
 
     WifiInfo info() const override { return state; }
+
+    bool rssi(int &dbm) const override
+    {
+        if (!rssi_ok || state.phase != WifiPhase::Connected || state.ip.empty()) {
+            return false;
+        }
+        dbm = rssi_value;
+        return true;
+    }
 
     bool startBleSetup(const BleSetupRequest &request) override
     {
@@ -455,16 +466,71 @@ public:
     }
 };
 
+class FakeLan : public LanService {
+public:
+    int init_calls = 0;
+    int poll_calls = 0;
+    int complete_calls = 0;
+    int shutdown_calls = 0;
+    LanObservation last_observation;
+    TimeConfig last_config;
+    TimeConfig last_pending;
+    TimeConfig last_applied;
+    bool last_complete_ok = false;
+    std::string last_error;
+    std::deque<TimeConfig> pending_configs;
+    std::vector<std::string> *calls = nullptr;
+
+    bool init(const TimeConfig &initial_config) override
+    {
+        ++init_calls;
+        last_config = initial_config;
+        return true;
+    }
+
+    bool poll(const LanObservation &observation, const TimeConfig &config,
+              TimeConfig &pending_config) override
+    {
+        ++poll_calls;
+        last_observation = observation;
+        last_config = config;
+        if (pending_configs.empty()) return false;
+        pending_config = pending_configs.front();
+        pending_configs.pop_front();
+        last_pending = pending_config;
+        if (calls) calls->push_back("lan_pending");
+        return true;
+    }
+
+    void completeTimeConfig(bool ok, const std::string &error,
+                            const TimeConfig &applied) override
+    {
+        ++complete_calls;
+        last_complete_ok = ok;
+        last_error = error;
+        last_applied = applied;
+        if (calls) calls->push_back("lan_complete");
+    }
+
+    void shutdown() override
+    {
+        ++shutdown_calls;
+        if (calls) calls->push_back("lan_shutdown");
+    }
+};
+
 struct Harness {
     FakePlatform platform;
     FakeWifi wifi;
     FakeClock clock;
+    FakeLan lan;
     App app;
 
-    Harness() : app(platform, wifi, clock)
+    Harness() : app(platform, wifi, clock, lan)
     {
         wifi.calls = &platform.calls;
         clock.calls = &platform.calls;
+        lan.calls = &platform.calls;
     }
 
     void boot()
@@ -605,9 +671,10 @@ void testBootAndMenu()
     // Boot samples only charger/USB for a possible BLE session; stored
     // credentials (Offline here) never auto-enter BLE.
     CHECK_EQ(h.wifi.start_ble_setup_calls, 0);
-    CHECK_EQ(h.platform.sensor_full_calls.size(), 2U);
-    CHECK_EQ(h.platform.sensor_full_calls[0], false);  // BLE power sampling
-    CHECK_EQ(h.platform.sensor_full_calls[1], true);   // DASHBOARD sensors
+    CHECK_EQ(h.platform.sensor_full_calls.size(), 3U);
+    CHECK_EQ(h.platform.sensor_full_calls[0], false);  // LAN status sampling
+    CHECK_EQ(h.platform.sensor_full_calls[1], false);  // BLE power sampling
+    CHECK_EQ(h.platform.sensor_full_calls[2], true);   // DASHBOARD sensors
 
     // No changes, no events: standby only, no repaint.
     h.step();
@@ -987,6 +1054,7 @@ void testPowerMenuConfirmAndPowerOff()
     CHECK_EQ(h.lastView().poweroff_day, true);
     CHECK_EQ(h.lastView().poweroff_variant, 1);
     CHECK_EQ(h.platform.delays.back(), 400U);
+    CHECK_EQ(h.lan.shutdown_calls, 1);
     CHECK_EQ(h.wifi.shutdown_calls, 1);
     CHECK_EQ(h.clock.shutdown_calls, 1);
     CHECK_EQ(h.platform.cues.back(), SoundCue::System);
@@ -1002,11 +1070,12 @@ void testPowerMenuConfirmAndPowerOff()
     const int i_present = find_last("present:POWER OFF");
     const int i_delay = find_last("delay:400");
     const int i_sound = find_last("sound:system");
+    const int i_lan = find_last("lan_shutdown");
     const int i_wifi = find_last("wifi_shutdown");
     const int i_clock = find_last("clock_shutdown");
     const int i_power = find_last("powerOff");
-    CHECK(i_present >= 0 && i_delay > i_present && i_sound > i_delay && i_wifi > i_sound &&
-          i_clock > i_sound && i_power > i_clock);
+    CHECK(i_present >= 0 && i_delay > i_present && i_sound > i_delay && i_lan > i_sound &&
+          i_wifi > i_lan && i_clock > i_wifi && i_power > i_clock);
 
     // CANCEL from POWER menu returns to the original screen (DASHBOARD).
     Harness c;
@@ -1041,6 +1110,7 @@ void testDeepSleepFlow()
     h.step();
     CHECK_EQ(h.platform.enter_sleep_calls, 1);
     CHECK_EQ(h.lastView().screen, Screen::Sleeping);
+    CHECK_EQ(h.lan.shutdown_calls, 1);
     CHECK_EQ(h.wifi.shutdown_calls, 1);
     CHECK_EQ(h.clock.shutdown_calls, 1);
     CHECK_EQ(h.platform.power_off_calls, 0);
@@ -1056,9 +1126,11 @@ void testDeepSleepFlow()
     };
     const int i_sound = find_last("sound:system");
     const int i_page = find_last("present:SLEEP");
+    const int i_lan = find_last("lan_shutdown");
     const int i_wifi = find_last("wifi_shutdown");
     const int i_sleep = find_last("enterDeepSleep");
-    CHECK(i_page >= 0 && i_sound > i_page && i_wifi > i_sound && i_sleep > i_wifi);
+    CHECK(i_page >= 0 && i_sound > i_page && i_lan > i_sound && i_wifi > i_lan &&
+          i_sleep > i_wifi);
 
     // Sleep-page failure must resume without sleeping, shutting WiFi down or
     // beeping; the POWER menu is repainted by the normal retry, and input is
@@ -1073,6 +1145,7 @@ void testDeepSleepFlow()
     const size_t f_cues_before = f.platform.cues.size();
     f.step();
     CHECK_EQ(f.platform.enter_sleep_calls, 0);
+    CHECK_EQ(f.lan.shutdown_calls, 0);
     CHECK_EQ(f.wifi.shutdown_calls, 0);
     CHECK_EQ(f.clock.shutdown_calls, 0);
     CHECK_EQ(f.lastView().screen, Screen::Sleeping);
@@ -2176,16 +2249,19 @@ void testSleepAndPowerOffFromBlePage()
         h.step();
         CHECK_EQ(h.lastView().screen, Screen::Sleeping);
         CHECK_EQ(h.platform.enter_sleep_calls, 1);
+        CHECK_EQ(h.lan.shutdown_calls, 1);
         CHECK_EQ(h.wifi.shutdown_calls, 1);
         CHECK_EQ(h.clock.shutdown_calls, 1);
         const int i_page = lastCallIndex(h.platform.calls, "present:SLEEP");
         const int i_sound = lastCallIndex(h.platform.calls, "sound:system");
+        const int i_lan = lastCallIndex(h.platform.calls, "lan_shutdown");
         const int i_wifi = lastCallIndex(h.platform.calls, "wifi_shutdown");
         const int i_clock = lastCallIndex(h.platform.calls, "clock_shutdown");
         const int i_sleep = lastCallIndex(h.platform.calls, "enterDeepSleep");
         CHECK(i_page >= 0);
         CHECK(i_sound > i_page);
-        CHECK(i_wifi > i_sound);
+        CHECK(i_lan > i_sound);
+        CHECK(i_wifi > i_lan);
         CHECK(i_clock > i_wifi);
         CHECK(i_sleep > i_clock);
     }
@@ -2208,21 +2284,116 @@ void testSleepAndPowerOffFromBlePage()
         h.step();
         CHECK_EQ(h.lastView().screen, Screen::PoweredOff);
         CHECK_EQ(h.platform.power_off_calls, 1);
+        CHECK_EQ(h.lan.shutdown_calls, 1);
         CHECK_EQ(h.wifi.shutdown_calls, 1);
         CHECK_EQ(h.clock.shutdown_calls, 1);
         const int i_page = lastCallIndex(h.platform.calls, "present:POWER OFF");
         const int i_delay = lastCallIndex(h.platform.calls, "delay:400");
         const int i_sound = lastCallIndex(h.platform.calls, "sound:system");
+        const int i_lan = lastCallIndex(h.platform.calls, "lan_shutdown");
         const int i_wifi = lastCallIndex(h.platform.calls, "wifi_shutdown");
         const int i_clock = lastCallIndex(h.platform.calls, "clock_shutdown");
         const int i_power = lastCallIndex(h.platform.calls, "powerOff");
         CHECK(i_page >= 0);
         CHECK(i_delay > i_page);
         CHECK(i_sound > i_delay);
-        CHECK(i_wifi > i_sound);
+        CHECK(i_lan > i_sound);
+        CHECK(i_wifi > i_lan);
         CHECK(i_clock > i_wifi);
         CHECK(i_power > i_clock);
     }
+}
+
+void testLanPumpAndTimeInfo()
+{
+    Harness h;
+    setClock(h, true, 12, 0);
+    h.wifi.setConnected("HomeNet", "192.168.1.42");
+    h.wifi.rssi_value = -55;
+    h.platform.sensors.battery_ok = true;
+    h.platform.sensors.battery_percent = 84;
+    h.platform.sensors.charger_ok = true;
+    h.platform.sensors.external_power = true;
+    h.boot();
+
+    CHECK(h.lan.poll_calls >= 1);
+    CHECK_EQ(h.lan.last_observation.wifi_connected, true);
+    CHECK_EQ(h.lan.last_observation.ssid, std::string("HomeNet"));
+    CHECK_EQ(h.lan.last_observation.ip, std::string("192.168.1.42"));
+    CHECK_EQ(h.lan.last_observation.rssi_ok, true);
+    CHECK_EQ(h.lan.last_observation.rssi, -55);
+    CHECK_EQ(h.lan.last_observation.battery_ok, true);
+    CHECK_EQ(h.lan.last_observation.battery_percent_ok, true);
+    CHECK_EQ(h.lan.last_observation.battery_percent, 84);
+    CHECK_EQ(h.lan.last_observation.charging, true);
+    CHECK_EQ(h.lan.last_observation.external_power, true);
+    CHECK(h.lan.last_observation.uptime_s > 0);
+    CHECK_EQ(h.lan.complete_calls, 0);
+
+    // Missing charger/RSSI readings are reported as unavailable, not faked.
+    h.platform.sensors.charger_ok = false;
+    h.platform.sensors.external_power = true;
+    h.wifi.rssi_ok = false;
+    h.step();
+    CHECK_EQ(h.lan.last_observation.charging, false);
+    CHECK_EQ(h.lan.last_observation.external_power, false);
+    CHECK_EQ(h.lan.last_observation.rssi_ok, false);
+
+    // A valid LAN PUT is applied by the main task through Clock::setConfig,
+    // SNTP is serviced before the response completes, and completion is
+    // reported only afterwards.
+    TimeConfig requested;
+    requested.utc_offset_minutes = 330;
+    requested.ntp_server1 = "time.example.com";
+    requested.ntp_server2.clear();
+    requested.refresh_minutes = 15;
+    h.lan.pending_configs.push_back(requested);
+    const int set_before = h.clock.set_config_calls;
+    const int service_before = h.clock.service_calls;
+    h.step();
+    CHECK_EQ(h.clock.set_config_calls, set_before + 1);
+    CHECK_EQ(h.lan.complete_calls, 1);
+    CHECK_EQ(h.lan.last_complete_ok, true);
+    CHECK(h.lan.last_applied == requested);
+    CHECK(h.clock.config_state == requested);
+    CHECK(h.clock.service_calls > service_before);
+    CHECK_EQ(h.clock.last_connected, true);
+    CHECK_EQ(h.lastView().time.utc_offset_minutes, 330);
+
+    // Save failure: completion reports false/error and the old config stays.
+    h.clock.set_config_result = false;
+    h.clock.set_config_error = kTimeErrorSave;
+    const TimeConfig old = h.clock.config_state;
+    h.lan.pending_configs.push_back(requested);
+    h.step();
+    CHECK_EQ(h.lan.complete_calls, 2);
+    CHECK_EQ(h.lan.last_complete_ok, false);
+    CHECK_EQ(h.lan.last_error, std::string(kTimeErrorSave));
+    CHECK(h.clock.config_state == old);
+    h.clock.set_config_result = true;
+    h.clock.set_config_error.clear();
+
+    // TIME info page stays read-only but repaints when a LAN-updated config
+    // arrives while the page is open.
+    openSettings(h);
+    h.platform.pushTapLogical(Layout::Landscape, kSettingsTimeX, kSettingsTimeY);
+    h.step();
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    const size_t before = h.platform.presents.size();
+    TimeConfig second;
+    second.utc_offset_minutes = -300;
+    second.ntp_server1 = "pool.ntp.org";
+    second.ntp_server2 = "ntp.aliyun.com";
+    second.refresh_minutes = 30;
+    h.lan.pending_configs.push_back(second);
+    h.step();
+    CHECK_EQ(h.platform.presents.size(), before + 1);
+    CHECK_EQ(h.lastView().screen, Screen::TimeInfo);
+    CHECK(h.lastView().time == second);
+    CHECK_EQ(h.lan.complete_calls, 3);
+    // Unchanged config: no extra repaint.
+    h.step();
+    CHECK_EQ(h.platform.presents.size(), before + 1);
 }
 
 }  // namespace
@@ -2251,6 +2422,7 @@ int main()
     testDashboardPageAndRefresh();
     testTimeInfoReadOnly();
     testSleepAndPowerOffFromBlePage();
+    testLanPumpAndTimeInfo();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

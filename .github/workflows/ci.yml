@@ -34,7 +34,7 @@ jobs:
           . "$IDF_PATH/export.sh"
           idf.py -B build reconfigure
 
-      - name: Run host tests (11 suites, fail-closed)
+      - name: Run host tests (13 suites, fail-closed)
         run: ./tests/host/run_tests.sh
 
   firmware:

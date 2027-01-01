@@ -289,6 +289,21 @@ struct WifiEsp::Impl {
         return snapshot;
     }
 
+    // Main-task only: reads the live AP record. During a BLE session the
+    // provisioning manager owns the STA, so report "unavailable" rather than
+    // querying the driver while it is gated off.
+    bool rssi(int &dbm) const
+    {
+        dbm = 0;
+        if (!initialized || shutdown_done) return false;
+        if (info().phase != WifiPhase::Connected) return false;
+        if (ble_gate.load()) return false;
+        wifi_ap_record_t ap = {};
+        if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+        dbm = static_cast<int>(ap.rssi);
+        return true;
+    }
+
     void syncGeneration()
     {
         event_generation.store(core.connectGeneration());
@@ -573,7 +588,7 @@ struct WifiEsp::Impl {
                 ESP_LOGI(kTag, "BLE provisioning succeeded: SSID %s, IP %s",
                          post.ssid.c_str(), post.ip.c_str());
             } else {
-                ESP_LOGE(kTag, "Credentials save failed; credentials not saved; stopping BLE");
+                ESP_LOGE(kTag, "Credentials save failed; credentials not saved; keeping BLE for STORE_FAILED");
             }
             executeActions(save_result.actions, now_us);
         }
@@ -705,6 +720,14 @@ struct WifiEsp::Impl {
             }
             return;
         }
+        case WifiEventType::BleStoreFailedIssued: {
+            res = core.handleEvent(event, now);
+            executeActions(res.actions, now);
+            if (res.notice == WifiNotice::BleStoreFailedServed) {
+                ESP_LOGI(kTag, "STORE_FAILED served; stopping BLE in 500 ms");
+            }
+            return;
+        }
         }
     }
 
@@ -768,6 +791,15 @@ struct WifiEsp::Impl {
             ESP_LOGW(kTag, "Pairing incomplete: token not fetched within %lld s; stopping BLE",
                      static_cast<long long>(kBleTokenTimeoutUs / 1000000));
             break;
+        case WifiNotice::BleStoreFailedServed:
+            break;
+        case WifiNotice::BleStoreFailedStop:
+            ESP_LOGI(kTag, "BLE stopped after STORE_FAILED grace; credentials not saved");
+            break;
+        case WifiNotice::BleStoreFailedTimeout:
+            ESP_LOGW(kTag, "STORE_FAILED not fetched within %lld s; stopping BLE",
+                     static_cast<long long>(kBleTokenTimeoutUs / 1000000));
+            break;
         case WifiNotice::BleTokenStop:
             ESP_LOGD(kTag, "Device token grace elapsed; stopping BLE");
             break;
@@ -775,7 +807,7 @@ struct WifiEsp::Impl {
             ESP_LOGW(kTag, "BLE connect failed; resetting provisioning state");
             break;
         case WifiNotice::SaveFailed:
-            ESP_LOGE(kTag, "Credentials save failed; credentials not saved; stopping BLE");
+            ESP_LOGE(kTag, "Credentials save failed; credentials not saved; keeping BLE for STORE_FAILED");
             break;
         case WifiNotice::ConnectTimeout:
             if (after.phase == WifiPhase::Offline) {
@@ -822,6 +854,17 @@ struct WifiEsp::Impl {
             executeActions(token_result.actions, now);
             if (token_result.notice == WifiNotice::BleTokenIssued) {
                 ESP_LOGI(kTag, "Device token issued; stopping BLE in 500 ms");
+            }
+            syncGeneration();
+        }
+
+        now = esp_timer_get_time();
+        if (ble.takeStoreFailedIssued()) {
+            const WifiResult store_failed =
+                core.handleEvent(WifiEvent::bleStoreFailedIssued(), now);
+            executeActions(store_failed.actions, now);
+            if (store_failed.notice == WifiNotice::BleStoreFailedServed) {
+                ESP_LOGI(kTag, "STORE_FAILED served; stopping BLE in 500 ms");
             }
             syncGeneration();
         }
@@ -1056,6 +1099,11 @@ void WifiEsp::poll()
 WifiInfo WifiEsp::info() const
 {
     return impl_->info();
+}
+
+bool WifiEsp::rssi(int &dbm) const
+{
+    return impl_->rssi(dbm);
 }
 
 bool WifiEsp::startBleSetup(const BleSetupRequest &request)

@@ -9,6 +9,7 @@ idf_component_register(
         assets
         clock
         wifi
+        lan
         sound
         sticky_hal
     PRIV_REQUIRES

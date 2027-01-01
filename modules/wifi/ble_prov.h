@@ -15,7 +15,7 @@
 // amount of state shared between the protocomm/manager tasks and the main task:
 //   - CRED_SUCCESS -> atomic flag (the main task reads the netif IP + makes the
 //     token and feeds WifiCore::handleEvent(bleConnected)),
-//   - device-token handler -> atomic token_issued flag,
+//   - device-token handler -> atomic token_issued / store_failed_issued flags,
 //   - token state (NotReady / Ready / StoreFailed) guarded by a mutex.
 //
 // All manager lifecycle calls (start/stop/reset) happen on the main task.
@@ -56,6 +56,8 @@ public:
     void clearCredSuccess();
     // One-shot token-issued signal set by the endpoint handler.
     bool takeTokenIssued();
+    // One-shot STORE_FAILED-served signal set by the endpoint handler.
+    bool takeStoreFailedIssued();
 
     // ---- token state (mutex protected; the endpoint only reads it) --------
     void setTokenReady(const std::string &token);

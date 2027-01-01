@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_platform.h"
 #include "esp_sleep.h"
+#include "lan_service.h"
 #include "nvs_flash.h"
 #include "sound.h"
 #include "sticky_battery.h"
@@ -104,12 +105,20 @@ extern "C" void app_main()
         ESP_LOGW(kTag, "Clock init failed; time will be shown as --");
     }
 
+    // LAN API (HTTP :80 + mDNS) starts after WiFi init; mDNS becomes visible
+    // once the station gets an IP. Failure is non-fatal (manual IP fallback).
+    auto lan = createLanService();
+    ESP_ERROR_CHECK(lan != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
+    if (!lan->init(clock->config())) {
+        ESP_LOGW(kTag, "LAN API unavailable");
+    }
+
     ESP_ERROR_CHECK(assets_init());
 
     auto display = createUiDisplay();
     ESP_ERROR_CHECK(display != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
     UiRenderer renderer(*display);
     EspPlatform platform(renderer);
-    App app(platform, *wifi, *clock);
+    App app(platform, *wifi, *clock, *lan);
     app.run();
 }

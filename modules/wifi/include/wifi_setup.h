@@ -34,6 +34,11 @@ public:
     // Thread-safe snapshot for the UI.
     virtual WifiInfo info() const = 0;
 
+    // Main-task RSSI query for the currently connected AP, in dBm. Returns
+    // false when not Connected or while a BLE provisioning session owns the
+    // STA (or the driver rejects the query); callers must not fake 0 dBm.
+    virtual bool rssi(int &dbm) const = 0;
+
     // Main-task actions. Each applies its state transition synchronously and
     // returns false when it was rejected or failed (info().error explains).
     // startBleSetup starts a BLE pairing session (random PIN on screen); it is

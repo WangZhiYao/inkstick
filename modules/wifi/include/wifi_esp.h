@@ -17,6 +17,7 @@ public:
     bool init() override;
     void poll() override;
     WifiInfo info() const override;
+    bool rssi(int &dbm) const override;
     bool startBleSetup(const BleSetupRequest &request = BleSetupRequest{}) override;
     void cancelSetup() override;
     bool reconnect() override;

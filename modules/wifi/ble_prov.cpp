@@ -56,6 +56,7 @@ struct BleProv::Impl {
 
     std::atomic<bool> cred_success{false};
     std::atomic<bool> token_issued{false};
+    std::atomic<bool> store_failed_issued{false};
 
     mutable std::mutex token_mutex;
     TokenState token_state = TokenState::NotReady;
@@ -106,6 +107,7 @@ struct BleProv::Impl {
         std::lock_guard<std::mutex> lock(token_mutex);
         wipeString(token);
         token_state = TokenState::NotReady;
+        store_failed_issued.store(false);
     }
 
     void rollbackStart()
@@ -207,6 +209,7 @@ struct BleProv::Impl {
 
         std::string response;
         bool issued = false;
+        bool store_failed = false;
         {
             std::lock_guard<std::mutex> lock(self->token_mutex);
             if (self->token_state == TokenState::Ready && !self->token.empty()) {
@@ -218,6 +221,7 @@ struct BleProv::Impl {
                 issued = true;
             } else if (self->token_state == TokenState::StoreFailed) {
                 response = kStoreFailedJson;
+                store_failed = true;
             } else {
                 response = kNotReadyJson;
             }
@@ -228,9 +232,10 @@ struct BleProv::Impl {
         buffer[response.size()] = '\0';
         *outbuf = buffer;
         *outlen = static_cast<ssize_t>(response.size());
-        // Only mark the token as issued once the response buffer was handed
+        // Only mark the response as served once the response buffer was handed
         // out successfully (a failed allocation must not stop BLE early).
         if (issued) self->token_issued.store(true);
+        if (store_failed) self->store_failed_issued.store(true);
         return ESP_OK;
     }
 };
@@ -413,6 +418,11 @@ void BleProv::clearCredSuccess()
 bool BleProv::takeTokenIssued()
 {
     return impl_->token_issued.exchange(false);
+}
+
+bool BleProv::takeStoreFailedIssued()
+{
+    return impl_->store_failed_issued.exchange(false);
 }
 
 void BleProv::setTokenReady(const std::string &token)
