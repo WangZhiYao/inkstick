@@ -49,6 +49,8 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
+`idf.py build` 会先由 `tools/pack_assets.py` 生成 `build/assets.bin`（`lightday.rle` + `ui.rle` + `dashboard_glyphs.bin` 的 INKA 容器）；`idf.py flash` 会把固件烧到 `ota_0`（0x20000）并把这个资源镜像烧到 `assets` 分区（0x820000）。只更新资源可用 `idf.py assets-flash`；`idf.py merge-bin` 生成的合并镜像同样包含资源分区。改了分区表或从旧布局迁移后首次需要 `idf.py erase-flash flash`。
+
 `sdkconfig` 与 `managed_components/` 不入库：首次构建会按各组件的 `idf_component.yml` 由组件管理器拉取依赖并生成配置（`modules/ui/idf_component.yml` 声明配网二维码用的 `espressif/qrcode`；`components/button/idf_component.yml` 声明其构建依赖 `cmake_utilities`）。
 
 > [!TIP]
@@ -90,7 +92,7 @@ main/                    组合根
 modules/                 自研应用组件（ESP-IDF component；公共头在各自 include/）
   app/                   深 App 状态机与生产 EspPlatform 适配器
   ui/                    视图契约（Layout / Screen / AppView）、命中几何、渲染器、PSRAM 逻辑帧
-  assets/                内嵌 RLE 帧（lightday.rle / ui.rle）、帧解码与 DASHBOARD 字形 atlas
+  assets/                预渲染 RLE 帧（lightday.rle / ui.rle）、帧解码、INKA 容器与 DASHBOARD 字形 atlas（打包进 assets 分区）
   clock/                 wall_clock / time_settings / Clock port / esp_clock（RTC / NVS / SNTP）
   wifi/                  WifiService port / wifi_core 纯状态机 / wifi_esp 适配器
   portal/                统一 setup portal（HTTP/DNS）+ web/*.html 网页模板（构建时嵌入）
@@ -99,8 +101,9 @@ modules/                 自研应用组件（ESP-IDF component；公共头在�
 components/              vendored 驱动与板级驱动层（公共头见各自 include/）
   seeed_epaper/ gt911/ pcf8563/ bq27220/ button/ debug_logging/ sticky_hal/
 tests/host/              主机测试、stub 与测试 runner
-docs/images/             README 界面预览（视觉板，直接解码固件内嵌帧与 glyph atlas 渲染）
-partitions.csv           分区表：nvs / phy_init / 4 MB factory app
+tools/                   pack_assets.py（assets 分区镜像打包）· check_component_boundaries.py
+docs/images/             README 界面预览（视觉板，直接解码 modules/assets 中的帧与 glyph atlas 渲染）
+partitions.csv           分区表：nvs / phy_init / otadata / 双 4 MB OTA 槽 / 16 MB assets / 7.9 MB storage
 sdkconfig.defaults       目标、PSRAM、Flash 与 SNTP 配置基线
 ```
 
@@ -115,7 +118,7 @@ sdkconfig.defaults       目标、PSRAM、Flash 与 SNTP 配置基线
 
 ## 已知限制
 
-- 分区表只有单个 4 MB `factory` 应用分区，不支持 OTA；启用 OTA 前需要重新分区。
+- 分区表按 [docs/partition.md](../docs/partition.md) 预留双 4 MB OTA 槽、16 MB `assets` 只读资源分区与约 7.9 MB `storage` 可写数据分区；当前 `assets` 已存放 RLE 帧与 DASHBOARD 字形图集（`build/assets.bin`，约 1.66 MiB，运行时 mmap），固件不再内嵌这些资源（`inkstick.bin` 约 1.06 MiB，4 MB 槽余量 73%）。首版不启用 OTA，固件直接烧录到 `ota_0`，OTA 流程尚未接入。
 - 时区为固定 UTC 偏移，不处理夏令时。
 - 工具页与状态页使用 5×9 ASCII 点阵字体，不显示中文。
 - microSD 与 PDM 麦克风驱动已包含在 `components/`，但应用层尚未接入相应界面功能。

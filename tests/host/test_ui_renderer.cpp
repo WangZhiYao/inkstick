@@ -28,6 +28,8 @@ extern const uint8_t lightday_rle_start[] asm("_binary_lightday_rle_start");
 extern const uint8_t lightday_rle_end[] asm("_binary_lightday_rle_end");
 extern const uint8_t ui_rle_start[] asm("_binary_ui_rle_start");
 extern const uint8_t ui_rle_end[] asm("_binary_ui_rle_end");
+extern const uint8_t assets_bin_start[] asm("_binary_assets_bin_start");
+extern const uint8_t assets_bin_end[] asm("_binary_assets_bin_end");
 }
 
 namespace {
@@ -1872,8 +1874,9 @@ int main()
     CHECK(parseRawBlob(lightday_rle_start, lightday_rle_end, g_deck_blob));
     CHECK(loadFrames(g_ui_blob, g_ui_frames));
     CHECK(loadFrames(g_deck_blob, g_deck_frames));
-    CHECK_EQ(assets_init(), ESP_OK);
-    CHECK(glyph_font_init());
+    CHECK_EQ(assets_init_from_image(assets_bin_start,
+                                    static_cast<size_t>(assets_bin_end - assets_bin_start)),
+             ESP_OK);
 
     testStaticScreensMatchAssets();
     testMenuStatusGolden();

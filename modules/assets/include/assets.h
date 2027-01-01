@@ -1,13 +1,26 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 #include "esp_err.h"
 
 class Canvas;
 
-// Embedded content for the menu, settings, power screens and the apps.
+// Read-only content for the menu, settings, power screens and the apps, packed
+// into the `assets` flash partition (build/assets.bin, INKA container).
 // Frame indices live in assets_manifest.h; this module maps semantic requests
 // to frames in lightday.rle (52) and ui.rle (52).
+
+// Production entry (esp_assets_partition.cpp): finds the `assets` partition,
+// mmaps the INKA image and initializes both frame stores plus the DASHBOARD
+// glyph atlas. The mapping stays alive for the lifetime of the firmware.
 esp_err_t assets_init();
+
+// Pure initializer over an already-mapped INKA image. Used by the partition
+// adapter and host tests; validates the container and initializes the frame
+// stores and glyph atlas atomically (prior state is kept on failure).
+esp_err_t assets_init_from_image(const uint8_t *image, size_t size);
 
 // A LIGHT-DAY OF FACTS: page 0..24 (00..23 facts, 24 arrival). When page 24 is
 // requested with arrival_locked, the locked "STILL IN TRANSIT." frame is used.

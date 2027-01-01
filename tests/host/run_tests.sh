@@ -41,13 +41,21 @@ ASSET_DIR="$BUILD_DIR/assets"
 mkdir -p "$ASSET_DIR"
 cp modules/assets/lightday.rle modules/assets/ui.rle \
     modules/assets/dashboard_glyphs.bin "$ASSET_DIR/"
+python3 tools/pack_assets.py \
+    --output "$ASSET_DIR/assets.bin" \
+    --max-size 0x1000000 \
+    --deck modules/assets/lightday.rle \
+    --ui modules/assets/ui.rle \
+    --glyphs modules/assets/dashboard_glyphs.bin
 (
     cd "$ASSET_DIR"
     ld -r -b binary -o lightday_blob.o lightday.rle
     ld -r -b binary -o ui_blob.o ui.rle
     ld -r -b binary -o dashboard_glyphs_blob.o dashboard_glyphs.bin
+    ld -r -b binary -o assets_blob.o assets.bin
 )
 ASSET_OBJS=("$ASSET_DIR/lightday_blob.o" "$ASSET_DIR/ui_blob.o")
+ASSETS_BLOB_OBJ="$ASSET_DIR/assets_blob.o"
 GLYPH_BLOB_OBJ="$ASSET_DIR/dashboard_glyphs_blob.o"
 
 QRCODE_INCLUDE=(-I managed_components/espressif__qrcode/include)
@@ -132,16 +140,19 @@ run_case test_frame_store "${UI_INCLUDES[@]}" \
 
 run_case test_assets "${UI_INCLUDES[@]}" \
     tests/host/test_assets.cpp modules/assets/assets.cpp \
+    modules/assets/assets_image.cpp \
+    modules/assets/glyph_font.cpp \
     modules/assets/frame_store.cpp \
-    "${CANVAS_SRCS[@]}" "${ASSET_OBJS[@]}"
+    "${CANVAS_SRCS[@]}" "${ASSET_OBJS[@]}" "$ASSETS_BLOB_OBJ"
 
 run_case test_ui_renderer "${UI_INCLUDES[@]}" "${QRCODE_INCLUDE[@]}" \
     tests/host/test_ui_renderer.cpp modules/ui/ui_renderer.cpp \
     modules/ui/ui_geometry.cpp modules/assets/assets.cpp \
+    modules/assets/assets_image.cpp \
     modules/assets/frame_store.cpp modules/assets/glyph_font.cpp \
     modules/clock/wall_clock.cpp modules/clock/time_settings.cpp \
     modules/core/portal_form.cpp \
-    "${CANVAS_SRCS[@]}" "${QRCODE_OBJS[@]}" "${ASSET_OBJS[@]}" "$GLYPH_BLOB_OBJ"
+    "${CANVAS_SRCS[@]}" "${QRCODE_OBJS[@]}" "${ASSET_OBJS[@]}" "$ASSETS_BLOB_OBJ"
 
 run_case test_glyph_font "${UI_INCLUDES[@]}" \
     tests/host/test_glyph_font.cpp modules/assets/glyph_font.cpp \

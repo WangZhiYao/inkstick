@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "driver/gpio.h"
+#include "esp_bit_defs.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -39,7 +40,7 @@ void wait_for_ai_button_release()
 
 void sticky_power_log_wakeup_reason()
 {
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) {
+    if (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_EXT1)) {
         ESP_LOGI(kTag, "Woke from deep sleep by AI button");
     }
 }

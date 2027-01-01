@@ -2,6 +2,7 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_bit_defs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_sleep.h"
@@ -32,7 +33,7 @@ esp_err_t configure_output(gpio_num_t pin, uint32_t level)
 esp_err_t board_init()
 {
     const bool woke_from_deep_sleep =
-        esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
+        (esp_sleep_get_wakeup_causes() & ~BIT(ESP_SLEEP_WAKEUP_UNDEFINED)) != 0;
 
     if (woke_from_deep_sleep) {
         // POWER_HOLD and POWER_LOCK were retained across deep sleep. Preload

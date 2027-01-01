@@ -9,6 +9,12 @@
 #include "canvas.h"
 #include "glyph_font.h"
 
+extern "C" {
+extern const uint8_t dashboard_glyphs_bin_start[]
+    asm("_binary_dashboard_glyphs_bin_start");
+extern const uint8_t dashboard_glyphs_bin_end[] asm("_binary_dashboard_glyphs_bin_end");
+}
+
 namespace {
 
 int g_failures = 0;
@@ -55,9 +61,11 @@ int maxPixel(const std::vector<uint8_t> &frame, int width, int height, int x0, i
 
 void testAtlasLoads()
 {
-    CHECK(glyph_font_init());
+    const auto atlasStart = dashboard_glyphs_bin_start;
+    const size_t atlasSize = static_cast<size_t>(dashboard_glyphs_bin_end - atlasStart);
+    CHECK(glyph_font_init_from_atlas(atlasStart, atlasSize));
     CHECK(glyph_font_ready());
-    CHECK(glyph_font_init());  // idempotent
+    CHECK(glyph_font_init_from_atlas(atlasStart, atlasSize));  // idempotent re-init
 
     CHECK(glyph_text_width(GlyphFont::BebasTimeLand, "20:03") > 200);
     CHECK(glyph_text_width(GlyphFont::BebasTimePort, "20:03") > 200);
@@ -107,12 +115,23 @@ void testDrawing()
                            GrayLevel::White));
 }
 
+void testInvalidAtlasKeepsPriorState()
+{
+    CHECK(!glyph_font_init_from_atlas(nullptr, 0));
+    std::vector<uint8_t> bad(dashboard_glyphs_bin_start, dashboard_glyphs_bin_end);
+    bad[0] = 'X';
+    CHECK(!glyph_font_init_from_atlas(bad.data(), bad.size()));
+    CHECK(glyph_font_ready());
+    CHECK(glyph_text_width(GlyphFont::BebasTimeLand, "20:03") > 200);
+}
+
 }  // namespace
 
 int main()
 {
     testAtlasLoads();
     testDrawing();
+    testInvalidAtlasKeepsPriorState();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_glyph_font: %d failure(s)\n", g_failures);
         return 1;

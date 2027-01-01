@@ -56,11 +56,22 @@ jobs:
       - name: Check app image size
         run: |
           size=$(stat -c%s build/inkstick.bin)
-          limit=$((4 * 1024 * 1024))  # factory app partition in partitions.csv
+          limit=$((4 * 1024 * 1024))  # ota_0 app partition in partitions.csv
           pct=$((size * 100 / limit))
           echo "inkstick.bin: ${size} bytes / ${limit} bytes (${pct}%), $((limit - size)) bytes free" >> "$GITHUB_STEP_SUMMARY"
           if (( size > limit )); then
-            echo "::error::inkstick.bin exceeds the 4 MB factory app partition"
+            echo "::error::inkstick.bin exceeds the 4 MB OTA app partition"
+            exit 1
+          fi
+
+      - name: Check assets image size
+        run: |
+          size=$(stat -c%s build/assets.bin)
+          limit=$((16 * 1024 * 1024))  # assets partition in partitions.csv
+          pct=$((size * 100 / limit))
+          echo "assets.bin: ${size} bytes / ${limit} bytes (${pct}%), $((limit - size)) bytes free" >> "$GITHUB_STEP_SUMMARY"
+          if (( size > limit )); then
+            echo "::error::assets.bin exceeds the 16 MB assets partition"
             exit 1
           fi
 
@@ -77,6 +88,7 @@ jobs:
           path: |
             build/inkstick-merged.bin
             build/inkstick.bin
+            build/assets.bin
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin
             build/flasher_args.json

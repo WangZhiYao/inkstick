@@ -23,3 +23,10 @@ if(NOT CONFIG_SPIRAM OR NOT CONFIG_SPIRAM_MODE_OCT OR NOT CONFIG_SPIRAM_BOOT_INI
    OR NOT (CONFIG_SPIRAM_USE_MALLOC OR CONFIG_SPIRAM_USE_CAPS_ALLOC))
     message(FATAL_ERROR "Sticky display requires boot-initialized octal PSRAM in the capabilities heap")
 endif()
+
+# The assets partition image is part of merge-bin's flash_args; make direct
+# ninja invocations of merge-bin build it first too (idf.py merge-bin already
+# runs the default build).
+if(TARGET merge-bin AND TARGET assets_image)
+    add_dependencies(merge-bin assets_image)
+endif()

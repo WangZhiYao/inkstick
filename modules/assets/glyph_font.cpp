@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "esp_log.h"
@@ -15,11 +16,6 @@ constexpr size_t kHeaderBytes = 8;
 constexpr size_t kFontHeaderBytes = 4;
 constexpr size_t kGlyphRecordBytes = 20;
 constexpr int kMaxGlyphsPerFont = 160;
-
-extern "C" {
-extern const uint8_t dashboard_glyphs_bin_start[] asm("_binary_dashboard_glyphs_bin_start");
-extern const uint8_t dashboard_glyphs_bin_end[] asm("_binary_dashboard_glyphs_bin_end");
-}
 
 struct Glyph {
     uint32_t codepoint = 0;
@@ -101,17 +97,13 @@ uint32_t nextCodepoint(const char *text, size_t &index)
     return 0xFFFDU;
 }
 
-bool parseAtlas()
+bool parseAtlas(const uint8_t *start, size_t total, FontSet *fonts)
 {
-    const uint8_t *start = dashboard_glyphs_bin_start;
-    const uint8_t *end = dashboard_glyphs_bin_end;
-    if (start == nullptr || end == nullptr || end <= start) {
+    if (start == nullptr || total < kHeaderBytes) {
         ESP_LOGE(kTag, "glyph blob unavailable");
         return false;
     }
-    const size_t total = static_cast<size_t>(end - start);
-    if (total < kHeaderBytes || std::memcmp(start, "INKG", 4) != 0 ||
-        start[4] != kVersion) {
+    if (std::memcmp(start, "INKG", 4) != 0 || start[4] != kVersion) {
         ESP_LOGE(kTag, "bad glyph header (size=%u)", static_cast<unsigned>(total));
         return false;
     }
@@ -136,7 +128,7 @@ bool parseAtlas()
             ESP_LOGE(kTag, "invalid glyph font id=%u count=%d", id, glyph_count);
             return false;
         }
-        if (s_fonts[id].loaded) {
+        if (fonts[id].loaded) {
             ESP_LOGE(kTag, "duplicate glyph font id=%u", id);
             return false;
         }
@@ -144,7 +136,7 @@ bool parseAtlas()
             ESP_LOGE(kTag, "truncated glyph table for font %u", id);
             return false;
         }
-        FontSet &set = s_fonts[id];
+        FontSet &set = fonts[id];
         set.glyphs.clear();
         set.glyphs.reserve(static_cast<size_t>(glyph_count));
         for (int i = 0; i < glyph_count; ++i) {
@@ -181,18 +173,14 @@ bool parseAtlas()
 
 }  // namespace
 
-bool glyph_font_init()
+bool glyph_font_init_from_atlas(const uint8_t *atlas, size_t size)
 {
-    if (s_ready) return true;
-    for (FontSet &set : s_fonts) {
-        set = FontSet{};
-    }
-    if (!parseAtlas()) {
-        for (FontSet &set : s_fonts) {
-            set = FontSet{};
-        }
-        s_ready = false;
+    FontSet parsed[static_cast<size_t>(GlyphFont::Count)];
+    if (!parseAtlas(atlas, size, parsed)) {
         return false;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(GlyphFont::Count); ++i) {
+        s_fonts[i] = std::move(parsed[i]);
     }
     s_ready = true;
     return true;

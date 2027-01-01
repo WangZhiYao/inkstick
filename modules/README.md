@@ -15,7 +15,7 @@ inkstick 的业务与自研基础设施组件。与 vendored 驱动分目录存�
 | `clock` | 时间子系统：`wall_clock`、`time_settings`、`Clock` port、`esp_clock`（RTC / NVS / SNTP 适配器）；`time_settings` 依赖 `core` 的 `portal_form` |
 | `portal` | 统一 setup portal：`portal_http`、`captive_dns.{h,cpp}`、`captive_dns_server.{h,cpp}`、网页访问器与 `web/*.html`（`EMBED_TXTFILES`） |
 | `wifi` | WiFi 配网服务：`WifiService` port（`wifi_setup.h`）、`wifi_core` 纯状态机、`wifi_esp` ESP 适配器 |
-| `assets` | 内嵌预渲染帧（`lightday.rle` / `ui.rle`）、`assets_manifest.h`、`frame_store`、`glyph_font` 与 `dashboard_glyphs.bin` |
+| `assets` | 预渲染帧（`lightday.rle` / `ui.rle`）与 `dashboard_glyphs.bin` 打包进 `assets` 分区（`tools/pack_assets.py` → `build/assets.bin`，运行时 `esp_assets_partition.cpp` 查找分区并 mmap）；`assets_image` INKA 容器解析、`assets_manifest.h`、`frame_store`、`glyph_font` |
 | `ui` | 视图契约 `app_types.h`、`ui_geometry`、`ui_renderer`、`ui_display` port 与 `esp_ui_display` 适配器 |
 | `sound` | 界面音效与 SOUND 开关（NVS 持久化） |
 | `app` | 深 `App` 状态机（`app.{h,cpp}`）+ 生产 `EspPlatform` 适配器（`esp_platform.{h,cpp}`） |
@@ -29,7 +29,7 @@ ui -> core, clock, assets, sticky_hal (PRIV: espressif__qrcode)
 wifi -> core, clock (PRIV: portal, esp_wifi, esp_netif, esp_event, nvs_flash, lwip, esp_timer)
 portal -> core, clock (PRIV: esp_http_server, esp_wifi, lwip, esp_timer)
 clock -> core (PRIV: sticky_hal, nvs_flash, esp_netif, esp_timer)
-assets -> sticky_hal
+assets -> sticky_hal (PRIV: esp_partition)
 sound -> (PRIV: sticky_hal, nvs_flash)
 core -> (无)
 ```

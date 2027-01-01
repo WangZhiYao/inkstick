@@ -41,7 +41,6 @@ esp_err_t sticky_buzzer_init()
     channel_config.gpio_num = PIN_BUZZER;
     channel_config.speed_mode = kSpeedMode;
     channel_config.channel = kChannel;
-    channel_config.intr_type = LEDC_INTR_DISABLE;
     channel_config.timer_sel = kTimer;
     channel_config.duty = 0;
     channel_config.hpoint = 0;

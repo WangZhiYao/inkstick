@@ -78,7 +78,7 @@ struct TimeSetupView {
 };
 
 // Complete description of one frame. The renderer is a pure function of this
-// view (plus the embedded assets), which keeps dynamic pages and status strips
+// view (plus the assets-partition frames), which keeps dynamic pages and status strips
 // testable on the host.
 struct AppView {
     Screen screen = Screen::Menu;

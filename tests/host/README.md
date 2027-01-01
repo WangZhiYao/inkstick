@@ -40,9 +40,14 @@ The script:
 - builds each suite with `-std=c++17 -Wall -Wextra -Werror` and shared
   `modules/*/include` flags for convenience (component boundaries are enforced
   separately by the check above; the IDF build remains the final authority on
-  ESP-IDF/managed dependencies), including the real
-  `Canvas`/`font`, embedded `modules/assets/lightday.rle` + `modules/assets/ui.rle` +
-  `modules/assets/dashboard_glyphs.bin`, and the vendored qrcode C sources);
+  ESP-IDF/managed dependencies), including the real `Canvas`/`font`, the vendored
+  qrcode C sources, and the real asset files. Before compiling, it runs
+  `tools/pack_assets.py` to build the same INKA `assets.bin` image the firmware
+  flashes to the `assets` partition, then embeds both that image and the raw
+  `modules/assets/lightday.rle` / `ui.rle` / `dashboard_glyphs.bin` blobs (the raw
+  blobs remain the independent expected-frame oracle for `test_assets` /
+  `test_ui_renderer`; the partition adapter itself is IDF-only and verified by
+  `idf.py build` + on-device logs);
 - runs the Node portal-JS state-machine tests (`portal_js_test.mjs`,
   `time_portal_js_test.mjs`);
 - writes temporary objects/binaries under `BUILD_DIR` (default
@@ -58,9 +63,9 @@ Suites (14 total):
 | `test_app` | Deep `App` with fake `AppPlatform`/`WifiService`/`Clock`: boot straight to DASHBOARD (input guard held during first paint), AI short → MENU, MENU/SETTINGS/WIFI/DEVICE/ABOUT navigation, **ABOUT `THE DECK` tap entry into A LIGHT-DAY and its `AI` back → ABOUT**, **DASHBOARD page refresh (valid minute bucket / invalid uptime bucket / NTP+offset changes)**, **unified setup portal entry (TIME default tab / WIFI default tab), time apply hook, cancel, saved grace → DASHBOARD, timeout, AP failure, WiFi-tab success from TIME setup, sleep cleanup**, sound toggle, hit boxes, arrival lock + unified bell, swipe/layout mapping, POWER menu/confirm defaults, POWER OFF/SLEEP ordering, sleep-page failure, stale-display input drop, orientation sync, WiFi actions, refresh retry/bookkeeping. |
 | `test_ui_geometry` | Single-source geometry: MENU/SETTINGS(landscape 4-slot / portrait 6-slot)/POWER/POWER OFF?/WIFI hit boxes, `settingsVisibleRows()` + `settingsWindowStart()` (landscape 4-row / portrait 6-row bottom-anchored window), gap splitting, borders, panel↔logical mapping, 2bpp rotations, layout/orientation/swipe mapping. |
 | `test_frame_store` | INKF header/offset/RLE validation, count up to 64 (including the old `offsets[64]` overflow), failure leaves previous store intact, malformed frames rejected. |
-| `test_assets` | `assets_manifest.h` index mapping vs the real 52/52-frame blobs, DASHBOARD static shell (50/51) and semantic `assets_*()` APIs. |
+| `test_assets` | INKA image packing/parsing (index, bounds, CRC32, missing entry, bad magic/version, truncated entries), `assets_init_from_image()` atomic re-init and failure-preserves-loaded-frames, `assets_manifest.h` index mapping vs the real 52/52-frame blobs, DASHBOARD static shell (50/51), SLEEP footer gray-level readability invariant and semantic `assets_*()` APIs. |
 | `test_ui_renderer` | `UiRenderer` with a fake `UiDisplay`: all screens/layouts, gray4 vs mono refresh modes, status strip, DEVICE valid/invalid time (`--`), **DASHBOARD golden frame (portrait 200px clock/date/`WEEK · DAY`, landscape 222px clock/date/timezone; sensors/battery/USB/refresh/NTP + invalid/N/A)**, **TIME SETUP QR/steps/error page**, WIFI Setup QR/`ap_ssid`, Connecting/Connected/Failed/Offline SSID/IP rules, non-Failed error rows, static asset composition. |
-| `test_glyph_font` | `dashboard_glyphs.bin` parse, font widths, UTF-8 middle-dot/degree lookup, white/gray glyph drawing, unknown-glyph fallback, invalid font/text handling. |
+| `test_glyph_font` | `dashboard_glyphs.bin` parse via `glyph_font_init_from_atlas()`, idempotent re-init, invalid atlas keeps prior state, font widths, UTF-8 middle-dot/degree lookup, white/gray glyph drawing, unknown-glyph fallback, invalid font/text handling. |
 | `test_time_settings` | TimeConfig defaults/validation (offset 15-min grid, NTP host rules, refresh options), `formatOffset`/`formatRefresh`, form parsing (missing/invalid/overflow/trim/optional NTP2). |
 | `test_wall_clock` | Validity (RTC read, 2000-01-01 sentinel, legacy 2026-01-01..07 window, trust flag), configurable minute offsets (half-hour/west/rollovers), weekday + day-of-year + ISO week number (year-boundary cases), arrival lock, power-off day/night, MENU 5-min bucket + DASHBOARD configurable refresh bucket and invalid-time uptime fallback, offline-sentinel stays invalid. |
 | `test_wifi_core` | Pure WiFi state machine: stored/pending/active credentials, boot/reconnect/post-drop 3 attempts, portal failure/save failure/start failure, cancel vs Connected race, stale GOT_IP/disconnect, connect-generation filtering, `ApplyStaConfig` failure retry, 180 s idle + 600 s hard cap, 20 s timeout, 1.5 s reconnect-ack fallback, reconnect/forget/shutdown transitions. |

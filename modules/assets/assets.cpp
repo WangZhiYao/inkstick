@@ -3,20 +3,12 @@
 #include <cstdint>
 
 #include "assets_manifest.h"
+#include "assets_image.h"
 #include "canvas.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "frame_store.h"
-
-// Linker symbols generated from the EMBED_FILES blobs (ld -r -b binary on the
-// host, EMBED_FILES in ESP-IDF). Declared with C linkage at file scope so host
-// clang accepts the asm-labelled symbols in a C++17 translation unit.
-extern "C" {
-extern const uint8_t lightday_rle_start[] asm("_binary_lightday_rle_start");
-extern const uint8_t lightday_rle_end[] asm("_binary_lightday_rle_end");
-extern const uint8_t ui_rle_start[] asm("_binary_ui_rle_start");
-extern const uint8_t ui_rle_end[] asm("_binary_ui_rle_end");
-}
+#include "glyph_font.h"
 
 namespace {
 
@@ -96,18 +88,41 @@ bool correct_canvas(const Canvas &canvas, bool portrait)
 
 }  // namespace
 
-esp_err_t assets_init()
+esp_err_t assets_init_from_image(const uint8_t *image, size_t image_size)
 {
-    // Parse both blobs into temporaries and commit only after both pass, so a
-    // failed init can never leave one asset set updated and the other stale.
+    assets_image::Image parsed;
+    const char *reason = nullptr;
+    if (!assets_image::parse(image, image_size, parsed, &reason)) {
+        ESP_LOGE(kTag, "assets image rejected: %s",
+                 reason != nullptr ? reason : "unknown error");
+        return ESP_ERR_INVALID_STATE;
+    }
+    const assets_image::Entry *deck_entry =
+        assets_image::find(parsed, assets_image::EntryId::DeckRle);
+    const assets_image::Entry *ui_entry =
+        assets_image::find(parsed, assets_image::EntryId::UiRle);
+    const assets_image::Entry *glyph_entry =
+        assets_image::find(parsed, assets_image::EntryId::GlyphAtlas);
+    if (deck_entry == nullptr || ui_entry == nullptr || glyph_entry == nullptr) {
+        ESP_LOGE(kTag, "assets image missing required entries (deck=%s ui=%s glyphs=%s)",
+                 deck_entry != nullptr ? "ok" : "missing",
+                 ui_entry != nullptr ? "ok" : "missing",
+                 glyph_entry != nullptr ? "ok" : "missing");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    // Parse both frame blobs into temporaries and commit only after both pass,
+    // so a failed init can never leave one asset set updated and the other stale.
     FrameStore deck;
     FrameStore ui;
-    esp_err_t result = frame_store_init(deck, lightday_rle_start, lightday_rle_end,
+    esp_err_t result = frame_store_init(deck, deck_entry->data,
+                                        deck_entry->data + deck_entry->size,
                                         "lightday.rle");
     if (result != ESP_OK) {
         return result;
     }
-    result = frame_store_init(ui, ui_rle_start, ui_rle_end, "ui.rle");
+    result = frame_store_init(ui, ui_entry->data, ui_entry->data + ui_entry->size,
+                              "ui.rle");
     if (result != ESP_OK) {
         return result;
     }
@@ -118,8 +133,15 @@ esp_err_t assets_init()
                  frame_store_count(ui), assets_manifest::kUiFrameCount);
         return ESP_ERR_INVALID_STATE;
     }
+    if (!glyph_font_init_from_atlas(glyph_entry->data, glyph_entry->size)) {
+        ESP_LOGE(kTag, "glyph atlas rejected (entry %u bytes)",
+                 static_cast<unsigned>(glyph_entry->size));
+        return ESP_ERR_INVALID_STATE;
+    }
     s_deck = deck;
     s_ui = ui;
+    ESP_LOGI(kTag, "assets image: %d entries, %u bytes (deck + ui + glyph atlas)",
+             parsed.entry_count, static_cast<unsigned>(parsed.size));
     return ESP_OK;
 }
 

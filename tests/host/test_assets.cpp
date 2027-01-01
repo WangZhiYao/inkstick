@@ -13,6 +13,7 @@
 
 #include "app_types.h"
 #include "assets.h"
+#include "assets_image.h"
 #include "assets_manifest.h"
 #include "canvas.h"
 #include "ui_test_helpers.h"
@@ -22,6 +23,8 @@ extern const uint8_t lightday_rle_start[] asm("_binary_lightday_rle_start");
 extern const uint8_t lightday_rle_end[] asm("_binary_lightday_rle_end");
 extern const uint8_t ui_rle_start[] asm("_binary_ui_rle_start");
 extern const uint8_t ui_rle_end[] asm("_binary_ui_rle_end");
+extern const uint8_t assets_bin_start[] asm("_binary_assets_bin_start");
+extern const uint8_t assets_bin_end[] asm("_binary_assets_bin_end");
 }
 
 namespace {
@@ -108,6 +111,23 @@ bool framesDiffer(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
     return !frameEqual(a.data(), b.data(), kLogicalBytes);
 }
 
+size_t assetsImageSize()
+{
+    return static_cast<size_t>(assets_bin_end - assets_bin_start);
+}
+
+void writeLe32(std::vector<uint8_t> &bytes, size_t offset, uint32_t value)
+{
+    CHECK(offset + 4 <= bytes.size());
+    if (offset + 4 > bytes.size()) {
+        return;
+    }
+    bytes[offset] = static_cast<uint8_t>(value & 0xFFU);
+    bytes[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFFU);
+    bytes[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFFU);
+    bytes[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFFU);
+}
+
 void testBlobHeadersMatchManifest()
 {
     CHECK(parseRawBlob(ui_rle_start, ui_rle_end, g_ui_blob));
@@ -128,6 +148,68 @@ void testBlobHeadersMatchManifest()
     CHECK_EQ(g_deck_frames.size(), 52U);
 }
 
+void testAssetsImageValidation()
+{
+    assets_image::Image image;
+    const char *reason = nullptr;
+    CHECK(assets_image::parse(assets_bin_start, assetsImageSize(), image, &reason));
+    CHECK_EQ(image.entry_count, 3);
+    const assets_image::Entry *deck =
+        assets_image::find(image, assets_image::EntryId::DeckRle);
+    const assets_image::Entry *ui =
+        assets_image::find(image, assets_image::EntryId::UiRle);
+    const assets_image::Entry *glyphs =
+        assets_image::find(image, assets_image::EntryId::GlyphAtlas);
+    CHECK(deck != nullptr);
+    CHECK(ui != nullptr);
+    CHECK(glyphs != nullptr);
+    if (deck != nullptr && ui != nullptr && glyphs != nullptr) {
+        CHECK_EQ(deck->size, static_cast<uint32_t>(lightday_rle_end - lightday_rle_start));
+        CHECK_EQ(ui->size, static_cast<uint32_t>(ui_rle_end - ui_rle_start));
+        CHECK(std::memcmp(deck->data, lightday_rle_start, deck->size) == 0);
+        CHECK(std::memcmp(ui->data, ui_rle_start, ui->size) == 0);
+        CHECK(assets_image::crc32(deck->data, deck->size) != 0U);
+    }
+
+    // Malformed containers must fail closed and never initialize the stores.
+    std::vector<uint8_t> badMagic(assets_bin_start, assets_bin_end);
+    badMagic[0] = 'X';
+    CHECK(!assets_image::parse(badMagic.data(), badMagic.size(), image, &reason));
+    CHECK(assets_init_from_image(badMagic.data(), badMagic.size()) != ESP_OK);
+
+    std::vector<uint8_t> badVersion(assets_bin_start, assets_bin_end);
+    badVersion[4] = 2;
+    CHECK(!assets_image::parse(badVersion.data(), badVersion.size(), image, &reason));
+
+    std::vector<uint8_t> zeroEntries(assets_bin_start, assets_bin_end);
+    zeroEntries[5] = 0;
+    CHECK(!assets_image::parse(zeroEntries.data(), zeroEntries.size(), image, &reason));
+
+    CHECK(!assets_image::parse(assets_bin_start, assetsImageSize() - 1, image, &reason));
+    CHECK(!assets_image::parse(assets_bin_start, 4, image, &reason));
+    CHECK(!assets_image::parse(nullptr, 0, image, &reason));
+
+    std::vector<uint8_t> badCrc(assets_bin_start, assets_bin_end);
+    badCrc.back() ^= 0xFFU;
+    CHECK(!assets_image::parse(badCrc.data(), badCrc.size(), image, &reason));
+
+    std::vector<uint8_t> badOffset(assets_bin_start, assets_bin_end);
+    writeLe32(badOffset, assets_image::kHeaderBytes + 4, 0xFFFFFFF0U);
+    CHECK(!assets_image::parse(badOffset.data(), badOffset.size(), image, &reason));
+
+    std::vector<uint8_t> badIds(assets_bin_start, assets_bin_end);
+    badIds[assets_image::kHeaderBytes + assets_image::kEntryBytes] = 0;
+    CHECK(!assets_image::parse(badIds.data(), badIds.size(), image, &reason));
+
+    // A well-formed container without the glyph entry parses but cannot
+    // initialize the asset set.
+    std::vector<uint8_t> missingGlyphs(assets_bin_start, assets_bin_end);
+    missingGlyphs[assets_image::kHeaderBytes + 2 * assets_image::kEntryBytes] = 9;
+    CHECK(assets_image::parse(missingGlyphs.data(), missingGlyphs.size(), image, &reason));
+    CHECK_EQ(assets_init_from_image(missingGlyphs.data(), missingGlyphs.size()),
+             ESP_ERR_NOT_FOUND);
+}
+
 void testPreInitFailure()
 {
     LogicalFrame land(false);
@@ -144,8 +226,15 @@ void testPreInitFailure()
     CHECK(assets_dashboard(port.canvas, true) != ESP_OK);
     CHECK(assets_menu(port.canvas, 0, true) != ESP_OK);
 
-    CHECK_EQ(assets_init(), ESP_OK);
-    CHECK_EQ(assets_init(), ESP_OK);  // idempotent re-init
+    CHECK_EQ(assets_init_from_image(assets_bin_start, assetsImageSize()), ESP_OK);
+    CHECK_EQ(assets_init_from_image(assets_bin_start, assetsImageSize()), ESP_OK);
+
+    // A rejected image after a successful init must leave the loaded frames
+    // usable (no partial overwrite).
+    std::vector<uint8_t> badMagic(assets_bin_start, assets_bin_end);
+    badMagic[0] = 'X';
+    CHECK(assets_init_from_image(badMagic.data(), badMagic.size()) != ESP_OK);
+    CHECK_EQ(assets_menu(land.canvas, 0, false), ESP_OK);
 }
 
 void testMenu()
@@ -325,6 +414,25 @@ void testAboutSleepAndPowerOffPages()
     CHECK(whiteFraction(port.bytes.data(), 480, 800, 0, 0, 480, 800) > 0.6);
     CHECK(framesDiffer(g_ui_frames[static_cast<size_t>(sleep_land)],
                        g_ui_frames[static_cast<size_t>(sleep_port)]));
+
+    // SLEEP footer readability: 12 px DarkGray copy in both orientations; the
+    // old 10/11 px LightGray footer must not come back.
+    auto countGray = [](const LogicalFrame &frame, int width, int height, int x0,
+                        int y0, int x1, int y1, uint8_t gray) {
+        int count = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                if (pixelAt(frame.bytes.data(), width, height, x, y) == gray) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+    CHECK(countGray(land, 800, 480, 36, 450, 766, 466, 1) >= 400);
+    CHECK_EQ(countGray(land, 800, 480, 36, 450, 766, 466, 2), 0);
+    CHECK(countGray(port, 480, 800, 30, 732, 449, 746, 1) >= 300);
+    CHECK_EQ(countGray(port, 480, 800, 30, 732, 449, 746, 2), 0);
 
     // POWER OFF closing pages: day (white) / night (black) x 3 titles x 2
     // orientations, plus pairwise-distinct variants.
@@ -524,6 +632,7 @@ void testInvalidArguments()
 int main()
 {
     testBlobHeadersMatchManifest();
+    testAssetsImageValidation();
     testPreInitFailure();
     testMenu();
     testSettings();

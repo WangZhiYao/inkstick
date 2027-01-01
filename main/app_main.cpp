@@ -16,7 +16,6 @@
 #include "esp_log.h"
 #include "esp_platform.h"
 #include "esp_sleep.h"
-#include "glyph_font.h"
 #include "nvs_flash.h"
 #include "sound.h"
 #include "sticky_battery.h"
@@ -106,7 +105,6 @@ extern "C" void app_main()
     }
 
     ESP_ERROR_CHECK(assets_init());
-    ESP_ERROR_CHECK(glyph_font_init() ? ESP_OK : ESP_ERR_INVALID_STATE);
 
     auto display = createUiDisplay();
     ESP_ERROR_CHECK(display != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
